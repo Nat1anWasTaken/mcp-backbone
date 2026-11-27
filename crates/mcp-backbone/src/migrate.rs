@@ -10,7 +10,7 @@ use sqlx::{PgPool, migrate::Migrator};
 /// The table the framework's migrations are tracked in.
 pub const CORE_TABLE: &str = "_mcp_backbone_migrations";
 
-/// The table a service's migrations are tracked in; see [`service_migrator!`].
+/// The table a service's migrations are tracked in; see [`crate::service_migrator!`].
 pub const SERVICE_TABLE: &str = "_service_migrations";
 
 /// The framework's own migrations.

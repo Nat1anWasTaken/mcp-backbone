@@ -1,5 +1,5 @@
 //! Helpers for tests that drive a service's HTTP app against a database
-//! from `#[sqlx::test(migrations = false)]`; call [`migrate`] first.
+//! from `#[sqlx::test(migrations = false)]`; call [`migrate()`] first.
 
 use std::sync::Arc;
 

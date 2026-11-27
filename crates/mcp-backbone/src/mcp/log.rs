@@ -93,7 +93,7 @@ pub fn logged_arguments(arguments: &Value) -> Value {
     bounded(arguments, &text)
 }
 
-/// Filters for [`list`].
+/// Filters for listing the call log.
 pub struct Filter {
     pub session_id: Option<Uuid>,
     pub status: Option<Status>,

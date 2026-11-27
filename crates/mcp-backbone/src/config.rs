@@ -102,7 +102,7 @@ impl Config {
 
     /// The dashboard allowlist rule: a user may sign in when the list is
     /// empty or names their login or email. Queries that re-check it for an
-    /// existing session use [`user_allowed_sql!`], its SQL twin.
+    /// existing session use its SQL twin, `user_allowed_sql!`.
     pub fn is_user_allowed(&self, login: Option<&str>, email: Option<&str>) -> bool {
         self.allowed_users.is_empty()
             || [login, email]
