@@ -54,7 +54,9 @@ pub struct Adoption {
     /// `links`), and leaves the service's tables as of `service_baseline`.
     pub after: &'static str,
     /// The last service migration whose result the SQL produces; it and
-    /// those before it are recorded as applied without running.
+    /// those before it are recorded as applied without running, and those
+    /// after it run within the adoption. Required when the service has
+    /// migrations, and only then.
     pub service_baseline: Option<i64>,
 }
 
@@ -67,7 +69,7 @@ pub async fn run(
     service: Option<&Migrator>,
     adoption: Option<&Adoption>,
 ) -> anyhow::Result<()> {
-    adopt(db, service, adoption).await?;
+    adopt(db, &CORE, service, adoption).await?;
     CORE.run(db)
         .await
         .context("running the framework's migrations")?;
@@ -88,9 +90,12 @@ async fn table_exists(conn: &mut sqlx::PgConnection, name: &str) -> sqlx::Result
 }
 
 /// Adopts the database if it is a legacy one, in one transaction, so a
-/// failure leaves it as it was.
+/// failure leaves it as it was: reshapes it, then brings both the
+/// framework's migrations (`core`) and the service's up to date, so no
+/// adopted database is left half migrated.
 async fn adopt(
     db: &PgPool,
+    core: &Migrator,
     service: Option<&Migrator>,
     adoption: Option<&Adoption>,
 ) -> anyhow::Result<()> {
@@ -120,12 +125,23 @@ async fn adopt(
             adoption.legacy_versions
         );
     }
+    match (service, adoption.service_baseline) {
+        (Some(_), None) => bail!(
+            "the service has migrations, but its adoption sets no `service_baseline`: set it \
+             to the last service migration the adoption's SQL produces the result of"
+        ),
+        (None, Some(baseline)) => bail!(
+            "the adoption sets `service_baseline` ({baseline}), but the service has no \
+             migrations: pass them with `App::migrations`"
+        ),
+        _ => {}
+    }
     tracing::info!(?versions, "adopting a legacy database");
     sqlx::raw_sql(adoption.before)
         .execute(&mut *tx)
         .await
         .context("running the adoption's `before` SQL")?;
-    CORE.run_direct(Some(CORE_BASELINE), &mut *tx, false)
+    core.run_direct(Some(CORE_BASELINE), &mut *tx, false)
         .await
         .context("completing the framework's baseline")?;
     sqlx::raw_sql(adoption.after)
@@ -135,11 +151,18 @@ async fn adopt(
     sqlx::query("ALTER TABLE _sqlx_migrations RENAME TO _legacy_sqlx_migrations")
         .execute(&mut *tx)
         .await?;
+    core.run_direct(None, &mut *tx, false)
+        .await
+        .context("running the framework's migrations after its baseline")?;
     if let (Some(service), Some(baseline)) = (service, adoption.service_baseline) {
         service
             .run_direct(Some(baseline), &mut *tx, true)
             .await
             .context("recording the service's baseline")?;
+        service
+            .run_direct(None, &mut *tx, false)
+            .await
+            .context("running the service's migrations after its baseline")?;
     }
     tx.commit().await?;
     tracing::info!("adopted the legacy database");
@@ -158,6 +181,59 @@ mod tests {
         after: include_str!("../tests/legacy/after.sql"),
         service_baseline: None,
     };
+
+    /// A migrator tracked in `table` with `migrations`, as `(version, sql)`.
+    fn migrator(table: &'static str, migrations: &[(i64, &'static str)]) -> Migrator {
+        use sqlx::{
+            SqlStr,
+            migrate::{Migration, MigrationType},
+        };
+        Migrator {
+            migrations: Cow::Owned(
+                migrations
+                    .iter()
+                    .map(|&(version, sql)| {
+                        Migration::new(
+                            version,
+                            Cow::Owned(format!("migration {version}")),
+                            MigrationType::Simple,
+                            SqlStr::from_static(sql),
+                            false,
+                        )
+                    })
+                    .collect(),
+            ),
+            table_name: Cow::Borrowed(table),
+            ..Migrator::DEFAULT
+        }
+    }
+
+    /// [`CORE`] plus a later migration with `sql`.
+    fn core_plus(sql: &'static str) -> Migrator {
+        let mut core = CORE.migrations.to_vec();
+        let later = migrator(CORE_TABLE, &[(CORE_BASELINE + 1, sql)]);
+        core.extend(later.migrations.iter().cloned());
+        Migrator {
+            migrations: Cow::Owned(core),
+            ..later
+        }
+    }
+
+    async fn exists(db: &PgPool, table: &str) -> bool {
+        sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    /// Whether `db` is still the legacy database, untouched.
+    async fn still_legacy(db: &PgPool) {
+        assert!(exists(db, LEGACY_TABLE).await);
+        assert!(!exists(db, CORE_TABLE).await);
+        assert!(!exists(db, SERVICE_TABLE).await);
+        assert!(!exists(db, "links").await);
+    }
 
     #[sqlx::test(migrations = false)]
     async fn fresh_databases_get_the_core_schema(db: PgPool) {
@@ -183,11 +259,88 @@ mod tests {
         let err = run(&db, None, Some(&wrong)).await.unwrap_err();
         assert!(err.to_string().contains("expects exactly [1, 2]"), "{err}");
         // Nothing changed.
-        let legacy: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
-            .fetch_one(&db)
+        still_legacy(&db).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn service_migrations_and_baselines_go_together(db: PgPool) {
+        LEGACY.run(&db).await.unwrap();
+        let service = migrator(SERVICE_TABLE, &[(1, "CREATE TABLE notes (id int)")]);
+        let err = run(&db, Some(&service), Some(&ADOPTION)).await.unwrap_err();
+        assert!(err.to_string().contains("no `service_baseline`"), "{err}");
+        let baselined = Adoption {
+            service_baseline: Some(1),
+            ..ADOPTION
+        };
+        let err = run(&db, None, Some(&baselined)).await.unwrap_err();
+        assert!(err.to_string().contains("no migrations"), "{err}");
+        still_legacy(&db).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn adoption_runs_every_migration_after_the_baselines(db: PgPool) {
+        LEGACY.run(&db).await.unwrap();
+        let core = core_plus("CREATE TABLE core_later (id int)");
+        let service = migrator(
+            SERVICE_TABLE,
+            &[
+                // Produced by the adoption's SQL, so never run.
+                (1, "SELECT * FROM no_such_table"),
+                (2, "CREATE TABLE service_later (id int)"),
+            ],
+        );
+        let adoption = Adoption {
+            service_baseline: Some(1),
+            ..ADOPTION
+        };
+        adopt(&db, &core, Some(&service), Some(&adoption))
             .await
             .unwrap();
-        assert!(legacy);
+        assert!(exists(&db, "core_later").await);
+        assert!(exists(&db, "service_later").await);
+        let applied: Vec<i64> =
+            sqlx::query_scalar("SELECT version FROM _service_migrations ORDER BY version")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(applied, [1, 2]);
+        // Starting again changes nothing.
+        adopt(&db, &core, Some(&service), Some(&adoption))
+            .await
+            .unwrap();
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_failing_migration_after_a_baseline_undoes_the_adoption(db: PgPool) {
+        LEGACY.run(&db).await.unwrap();
+        let adoption = Adoption {
+            service_baseline: Some(1),
+            ..ADOPTION
+        };
+        let service = migrator(
+            SERVICE_TABLE,
+            &[
+                (1, "CREATE TABLE notes (id int)"),
+                (2, "SELECT * FROM no_such_table"),
+            ],
+        );
+        let err = run(&db, Some(&service), Some(&adoption)).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the service's migrations after its baseline"),
+            "{err:#}"
+        );
+        still_legacy(&db).await;
+
+        let core = core_plus("SELECT * FROM no_such_table");
+        let fine = migrator(SERVICE_TABLE, &[(1, "CREATE TABLE notes (id int)")]);
+        let err = adopt(&db, &core, Some(&fine), Some(&adoption))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the framework's migrations after its baseline"),
+            "{err:#}"
+        );
+        still_legacy(&db).await;
     }
 
     #[sqlx::test(migrations = false)]
