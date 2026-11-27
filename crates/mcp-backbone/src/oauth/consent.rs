@@ -25,25 +25,25 @@ const CODE_TTL: TimeDelta = TimeDelta::minutes(5);
 
 #[derive(Serialize, FromRow)]
 pub struct PendingRequest {
-    client_id: String,
-    client_name: Option<String>,
-    client_uri: Option<String>,
-    logo_uri: Option<String>,
+    pub(crate) client_id: String,
+    pub(crate) client_name: Option<String>,
+    pub(crate) client_uri: Option<String>,
+    pub(crate) logo_uri: Option<String>,
     #[sqlx(skip)]
-    origin: Option<String>,
-    redirect_uri: String,
-    scope: String,
+    pub(crate) origin: Option<String>,
+    pub(crate) redirect_uri: String,
+    pub(crate) scope: String,
     /// The user's active session for this client, when re-authorizing, so the
     /// consent form starts from its current settings instead of the defaults.
     #[sqlx(json(nullable))]
-    existing_session: Option<ExistingSession>,
+    pub(crate) existing_session: Option<ExistingSession>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct ExistingSession {
-    name: String,
-    read_only: bool,
-    use_outbox: bool,
+pub(crate) struct ExistingSession {
+    pub(crate) name: String,
+    pub(crate) read_only: bool,
+    pub(crate) use_outbox: bool,
 }
 
 pub async fn show(

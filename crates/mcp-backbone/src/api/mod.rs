@@ -1,5 +1,7 @@
 //! The dashboard JSON API, mounted at `/api`.
 
+#[cfg(test)]
+mod contract;
 #[cfg(feature = "push")]
 mod push;
 mod sessions;
@@ -12,14 +14,15 @@ use axum::{
     middleware,
     routing::{get, post},
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::{
     auth::{CurrentUser, csrf_guard},
     error::{AppError, AppResult},
     oauth::consent,
-    service::Service,
-    state::{AppState, Core},
+    service::{Info, Service},
+    state::{AppState, Core, Features},
 };
 
 /// The framework's endpoints, behind the CSRF guard. The service's own
@@ -63,26 +66,60 @@ pub(crate) async fn not_found() -> AppError {
     AppError::NotFound
 }
 
+/// `GET /api/me`.
+#[derive(Serialize)]
+pub(crate) struct Me {
+    user: CurrentUser,
+    /// What [`Service::link_status`] reports.
+    link: Value,
+}
+
 async fn me<S: Service>(
     State(state): State<AppState<S>>,
     user: CurrentUser,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<Me>> {
     let link = state.service.link_status(&state.core, user.id).await?;
-    Ok(Json(json!({ "user": user, "link": link })))
+    Ok(Json(Me { user, link }))
 }
 
-/// What the dashboard needs to know about this server before signing in.
-async fn meta(State(core): State<Core>) -> Json<Value> {
-    let info = core.info;
-    Json(json!({
-        "backbone_version": env!("CARGO_PKG_VERSION"),
-        "service": {
-            "slug": info.slug,
-            "name": info.name,
-            "version": info.version,
-            "icon": info.icon,
-        },
-        "features": core.features,
-        "mcp_url": core.config.mcp_resource(),
-    }))
+/// `GET /api/meta`: what the dashboard needs to know about this server
+/// before signing in.
+#[derive(Serialize)]
+pub(crate) struct Meta {
+    backbone_version: &'static str,
+    service: MetaService,
+    features: Features,
+    mcp_url: String,
+}
+
+#[derive(Serialize)]
+struct MetaService {
+    slug: &'static str,
+    name: &'static str,
+    version: &'static str,
+    icon: Option<&'static str>,
+}
+
+impl Meta {
+    fn new(info: &'static Info, features: Features, mcp_url: String) -> Self {
+        Self {
+            backbone_version: env!("CARGO_PKG_VERSION"),
+            service: MetaService {
+                slug: info.slug,
+                name: info.name,
+                version: info.version,
+                icon: info.icon,
+            },
+            features,
+            mcp_url,
+        }
+    }
+}
+
+async fn meta(State(core): State<Core>) -> Json<Meta> {
+    Json(Meta::new(
+        core.info,
+        core.features,
+        core.config.mcp_resource(),
+    ))
 }

@@ -46,7 +46,7 @@
   },
   "scripts": {
     "build": "rm -rf dist dist-node && tsc -p tsconfig.build.json && tsc -p tsconfig.node.json",
-    "typecheck": "tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "typecheck": "tsc -p tsconfig.build.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.contract.json",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

@@ -19,5 +19,7 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  // Type checks only, by tsconfig.contract.json.
+  "exclude": ["src/api-contract.ts"]
 }

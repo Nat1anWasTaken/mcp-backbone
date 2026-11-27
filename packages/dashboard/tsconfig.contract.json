@@ -1,0 +1,8 @@
+{
+  // Checks the server's sample responses against the API types; see
+  // crates/mcp-backbone/src/api/contract.rs.
+  "extends": "./tsconfig.build.json",
+  "compilerOptions": { "noEmit": true },
+  "include": ["src/api-contract.ts"],
+  "exclude": []
+}

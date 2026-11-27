@@ -34,9 +34,9 @@ pub struct ListQuery {
 
 #[derive(Serialize)]
 pub struct Page {
-    items: Vec<ToolCall>,
+    pub(crate) items: Vec<ToolCall>,
     /// Pass as `before` for the next page; null on the last page.
-    next_before: Option<DateTime<Utc>>,
+    pub(crate) next_before: Option<DateTime<Utc>>,
 }
 
 pub async fn list(
@@ -63,10 +63,10 @@ pub async fn list(
 #[derive(Serialize)]
 pub struct Detail {
     #[serde(flatten)]
-    call: ToolCall,
+    pub(crate) call: ToolCall,
     /// The full arguments, which `arguments` may show truncated; null once
     /// the call has left the outbox and so cannot be edited.
-    editable_arguments: Option<Value>,
+    pub(crate) editable_arguments: Option<Value>,
 }
 
 pub async fn show<S: Service>(
