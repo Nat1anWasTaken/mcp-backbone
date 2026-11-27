@@ -18,6 +18,7 @@ pub mod sessions;
 pub mod state;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+pub mod upstream;
 pub mod web;
 
 pub use app::{App, router, start_background};
@@ -26,6 +27,7 @@ pub use error::{AppError, AppResult};
 pub use mcp::{Effect, NoArgs, Output, Stop, Targets, Tool};
 pub use service::{Access, Failure, Info, Linked, NoScope, Refusal, Scope, Service};
 pub use state::{AppState, Core};
+pub use upstream::CallError;
 
 // Re-exported for services' convenience and for `service_migrator!`.
 pub use axum;

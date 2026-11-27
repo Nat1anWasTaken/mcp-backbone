@@ -10,8 +10,7 @@ use std::{
 use axum::{Json, Router, extract::State, routing::post};
 use axum_extra::extract::CookieJar;
 use mcp_backbone::{
-    Access, AppResult, AppState, Core, Effect, Info, Linked, NoArgs, NoScope, Service,
-    Tool,
+    Access, AppResult, AppState, Core, Effect, Info, Linked, NoArgs, NoScope, Service, Tool,
     auth::{self, Profile},
     links::{LinkStore, NewLink, token_hash},
     sqlx::migrate::Migrator,
@@ -91,10 +90,15 @@ impl Service for Notes {
 
     fn tools(&self) -> Vec<Tool<Self>> {
         vec![
-            Tool::new("list_notes", Effect::Read, "List notes", "Lists the user's notes.")
-                .run(|account: Account, _: NoArgs| async move {
-                    Ok(account.with(|notes| notes.clone()))
-                }),
+            Tool::new(
+                "list_notes",
+                Effect::Read,
+                "List notes",
+                "Lists the user's notes.",
+            )
+            .run(|account: Account, _: NoArgs| async move {
+                Ok(account.with(|notes| notes.clone()))
+            }),
             Tool::new(
                 "write_note",
                 Effect::Idempotent,
@@ -113,18 +117,23 @@ impl Service for Notes {
                 });
                 Ok(())
             }),
-            Tool::new("delete_note", Effect::Destructive, "Delete a note", "Deletes a note.")
-                .summary(&["title"], &[])
-                .run(|account: Account, request: DeleteNote| async move {
-                    account.with(|notes| {
-                        let before = notes.len();
-                        notes.retain(|note| note.title != request.title);
-                        match notes.len() < before {
-                            true => Ok(()),
-                            false => Err(Error::NotFound(request.title)),
-                        }
-                    })
-                }),
+            Tool::new(
+                "delete_note",
+                Effect::Destructive,
+                "Delete a note",
+                "Deletes a note.",
+            )
+            .summary(&["title"], &[])
+            .run(|account: Account, request: DeleteNote| async move {
+                account.with(|notes| {
+                    let before = notes.len();
+                    notes.retain(|note| note.title != request.title);
+                    match notes.len() < before {
+                        true => Ok(()),
+                        false => Err(Error::NotFound(request.title)),
+                    }
+                })
+            }),
         ]
     }
 

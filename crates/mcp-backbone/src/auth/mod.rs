@@ -4,6 +4,7 @@
 //! sign-in route checks that with the upstream service (or another provider)
 //! and then calls [`sign_in`] with the resulting [`Profile`].
 
+pub mod attempts;
 mod session;
 
 use axum::{

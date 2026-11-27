@@ -256,7 +256,7 @@ pub use self::notes::{TestService, state, state_on, test_app, test_tools};
 /// A service for the framework's own tests: notes in folders, kept in
 /// memory, as an upstream account would keep them.
 #[cfg(test)]
-mod notes {
+pub(crate) mod notes {
     use std::{
         collections::BTreeMap,
         sync::{Arc, Mutex},
@@ -319,6 +319,11 @@ mod notes {
     }
 
     impl Account {
+        /// How many notes there are.
+        pub async fn count(&self) -> Result<usize, Error> {
+            self.with(|upstream| Ok(upstream.notes.len()))
+        }
+
         fn with<T>(&self, f: impl FnOnce(&mut Upstream) -> Result<T, Error>) -> Result<T, Error> {
             let mut upstream = self.upstream.lock().unwrap();
             if upstream.accepted_token.as_deref() != Some(&self.token) {

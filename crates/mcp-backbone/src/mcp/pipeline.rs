@@ -18,11 +18,11 @@ use super::{
     tools::{Action, Call, Tool},
 };
 use crate::{
-    links::LinkStore,
     oauth::AgentPrincipal,
     service::{Access, Failure, Linked, Refusal, Scope, Service},
     sessions::{self, Permissions},
     state::AppState,
+    upstream,
 };
 
 pub const REVOKED: &str = "This connection was disconnected in the dashboard.";
@@ -211,17 +211,8 @@ async fn failed<S: Service>(
 ) -> Stop {
     match state.service.classify(err) {
         Failure::Unauthorized => {
-            let message = state.service.relink_message(state);
-            if let Some(hash) = token_hash {
-                let store = LinkStore::new(state);
-                let reason = format!("{} rejected the credential.", state.info.name);
-                match store.mark_invalid(user_id, hash, &reason).await {
-                    Ok(true) => tracing::info!(%user_id, "credential rejected; needs re-link"),
-                    Ok(false) => {}
-                    Err(err) => tracing::warn!(%user_id, error = ?err, "flagging a link invalid"),
-                }
-            }
-            Stop::error(message)
+            upstream::mark_rejected(state, user_id, token_hash).await;
+            Stop::error(state.service.relink_message(state))
         }
         Failure::Denied(message) => Stop::denied(message),
         Failure::Other => Stop::error(err.to_string()),
@@ -287,11 +278,7 @@ pub(crate) async fn execute<S: Service>(
     }
     match outcome {
         Ok(output) => {
-            if let Some(hash) = &token_hash
-                && let Err(err) = LinkStore::new(state).mark_ok(user_id, hash).await
-            {
-                tracing::warn!(%user_id, error = ?err, "recording a working credential");
-            }
+            upstream::mark_ok(state, user_id, token_hash.as_deref()).await;
             let (outcome, result) = output.into_parts();
             let logged =
                 log::finish(&state.db, id, Status::Ok, result, None, started.elapsed()).await;

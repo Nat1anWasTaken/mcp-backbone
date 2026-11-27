@@ -590,3 +590,21 @@ async fn csrf_guard_rejects_cross_origin_and_non_json(db: PgPool) {
     let me = h.dashboard(Method::GET, "/api/me", None).await;
     assert_eq!(me.status.as_u16(), 401);
 }
+
+#[sqlx::test(migrations = false)]
+async fn dashboard_endpoints_can_call_upstream_too(db: PgPool) {
+    use crate::upstream::CallError;
+
+    let h = Harness::new(db).await;
+    let list = |account: crate::testing::notes::Account| async move { account.count().await };
+    assert!(matches!(
+        h.state.call(h.user_id, list).await,
+        Err(CallError::NotLinked)
+    ));
+    h.link("old", true).await;
+    h.service().add_note("work", "x");
+    h.service().revoke_token();
+    // Renewed once, like a tool call.
+    assert_eq!(h.state.call(h.user_id, list).await.unwrap(), 1);
+    assert_eq!(h.service().upstream.lock().unwrap().refreshes, 1);
+}
