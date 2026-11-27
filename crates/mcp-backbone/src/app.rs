@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use axum::{Router, routing::get};
+use axum::{Router, middleware, routing::get};
 use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
 use tokio::net::TcpListener;
 use tower_http::trace::TraceLayer;
@@ -156,7 +156,13 @@ pub fn router<S: Service>(state: AppState<S>) -> Router {
         .merge(auth::router(core.clone()).with_state(core.clone()))
         .merge(oauth::router().with_state(core.clone()))
         .nest("/api", api::router(&state))
-        .merge(state.service.routes())
+        // The service's routes get the same CSRF defence as the framework's.
+        .merge(
+            state
+                .service
+                .routes()
+                .layer(middleware::from_fn_with_state(core.clone(), auth::csrf_guard)),
+        )
         .route("/api/{*rest}", axum::routing::any(api::not_found))
         .merge(mcp::router(state.clone()))
         .fallback_service(web::service(&core.config.web_dist))

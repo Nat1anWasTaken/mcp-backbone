@@ -221,8 +221,8 @@ pub trait Service: Sized + Send + Sync + 'static {
     }
 
     /// Routes of the service's own: its sign-in under `/auth`, and dashboard
-    /// API endpoints under `/api` (protect mutating ones with
-    /// [`crate::auth::csrf_guard`]).
+    /// API endpoints under `/api`. They get the framework's CSRF guard:
+    /// mutating requests must be same-origin JSON.
     fn routes(&self) -> Router<AppState<Self>> {
         Router::new()
     }
