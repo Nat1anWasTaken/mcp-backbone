@@ -1937,8 +1937,16 @@ name = "notes-mcp"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "axum-extra",
  "mcp-backbone",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -1,10 +1,20 @@
 [package]
 name = "notes-mcp"
+description = "A small mcp-backbone service: notes kept in memory, for trying the framework out"
 version = "0.0.0"
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]
 mcp-backbone.workspace = true
 anyhow.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+uuid.workspace = true

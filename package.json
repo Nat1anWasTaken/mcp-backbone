@@ -1,0 +1,11 @@
+{
+  "name": "mcp-backbone-workspace",
+  "private": true,
+  "packageManager": "pnpm@12.11.2",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "lint": "pnpm -r lint",
+    "format:check": "pnpm -r format:check"
+  }
+}

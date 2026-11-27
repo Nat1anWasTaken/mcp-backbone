@@ -1,0 +1,154 @@
+import {
+  createContext,
+  useContext,
+  type ComponentType,
+  type ReactNode,
+} from "react"
+import type { LucideIcon } from "lucide-react"
+import type { RouteObject } from "react-router"
+
+import type { AgentSession, Me, OAuthRequest, ToolCall, User } from "./lib/api"
+
+/** A link in the sidebar. */
+export type NavItem = {
+  to: string
+  label: string
+  icon: LucideIcon
+  /** Only active on exactly `to`. */
+  end?: boolean
+  /** Rendered at the end of the item, e.g. a count. */
+  badge?: ComponentType
+}
+
+/** How healthy the user's link is, for banners and the consent screen. */
+export type LinkHealth = {
+  ok: boolean
+  /** Shown when not ok. */
+  title?: string
+  description?: ReactNode
+}
+
+/** Renders parts of a tool call specially, by tool name. */
+export type ToolCallRenderer = {
+  /** Replaces the arguments' JSON in the outbox and the activity log. */
+  arguments?: ComponentType<{
+    call: ToolCall
+    arguments: Record<string, unknown>
+  }>
+  /** Replaces the result's JSON in the activity log. */
+  result?: ComponentType<{ call: ToolCall }>
+  /** Replaces the outbox editor's field for these arguments. */
+  fields?: Record<string, ComponentType<ArgumentFieldProps>>
+  /** Shown beside the outbox editor on wide screens, e.g. a preview. */
+  aside?: ComponentType<{ call: ToolCall; arguments: Record<string, unknown> }>
+}
+
+/** One argument in the outbox editor. */
+export type ArgumentFieldProps = {
+  id: string
+  name: string
+  value: unknown
+  /** Every argument as edited so far. */
+  arguments: Record<string, unknown>
+  /** The agent's value. */
+  original: unknown
+  changed: boolean
+  /** The field's label, marked when edited. */
+  label: ReactNode
+  /** From the tool's schema. */
+  description?: string
+  onChange: (value: unknown) => void
+  /** Approving waits while any field says its input is invalid. */
+  onInvalidChange: (invalid: boolean) => void
+}
+
+export type SessionCardProps<S = Record<string, unknown>> = {
+  session: AgentSession<S>
+}
+
+/** Words the dashboard uses; override to fit the service. */
+export type Copy = {
+  /** What a connected agent is called, plural (default "Sessions"). */
+  sessions: string
+  /** What the read-only switch says it prevents. */
+  readOnlyDescription: string
+}
+
+export type DashboardConfig = {
+  /** The upstream product's name, e.g. "HackMD". */
+  name: string
+  /** URL of a square logo, e.g. "/hackmd.png". */
+  logo?: string
+  logoClassName?: string
+  /** The name MCP clients list the server under (default: the server's slug). */
+  serverName?: string
+  /** The login page's content, under the logo and title. */
+  login: ComponentType
+  /** Short line under the login title. */
+  loginDescription?: ReactNode
+  /** How the sidebar shows the user. */
+  userDisplay?: (user: User) => {
+    name: string
+    secondary?: string | null
+    avatarUrl?: string | null
+  }
+  /** The link's health from `/api/me`; when not ok, a banner says so. */
+  linkHealth?: (me: Me<unknown>) => LinkHealth
+  /** Extra sidebar links, after Overview, Sessions, Outbox and Activity. */
+  nav?: NavItem[]
+  /** Extra routes inside the signed-in layout. */
+  routes?: RouteObject[]
+  /** Extra routes outside it, e.g. sign-in callbacks. */
+  publicRoutes?: RouteObject[]
+  /** Cards at the top of the overview, e.g. the linked account. */
+  overviewCards?: ComponentType[]
+  /** Extra cards on a session's page, e.g. which workspaces it may touch. */
+  sessionCards?: ComponentType<SessionCardProps<never>>[]
+  /** Extra badges for a session, e.g. "Limited workspaces". */
+  sessionBadges?: (session: AgentSession<never>) => ReactNode
+  consent?: {
+    /** Whether the read-only switch starts on for new connections. */
+    readOnly?: boolean
+    /** Whether the outbox switch starts on for new connections. */
+    outbox?: boolean
+    /** Shown above the consent form. */
+    intro?: ComponentType<{ request: OAuthRequest }>
+  }
+  /** Special rendering of tool calls, by tool name. */
+  toolCalls?: Record<string, ToolCallRenderer>
+  /** Tool groups' display names, by `ToolInfo.group`. */
+  toolGroups?: Record<string, string>
+  copy?: Partial<Copy>
+}
+
+export type ResolvedConfig = DashboardConfig & { copy: Copy }
+
+const DEFAULT_COPY = (config: DashboardConfig): Copy => ({
+  sessions: "Sessions",
+  readOnlyDescription: `Block every tool that changes something in ${config.name}.`,
+})
+
+export function resolveConfig(config: DashboardConfig): ResolvedConfig {
+  return { ...config, copy: { ...DEFAULT_COPY(config), ...config.copy } }
+}
+
+const ConfigContext = createContext<ResolvedConfig | null>(null)
+
+export function ConfigProvider({
+  config,
+  children,
+}: {
+  config: ResolvedConfig
+  children: ReactNode
+}) {
+  return <ConfigContext value={config}>{children}</ConfigContext>
+}
+
+/** The dashboard's configuration. */
+export function useDashboardConfig(): ResolvedConfig {
+  const config = useContext(ConfigContext)
+  if (!config) {
+    throw new Error("useDashboardConfig must be used inside the dashboard")
+  }
+  return config
+}
