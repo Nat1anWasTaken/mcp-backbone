@@ -15,7 +15,8 @@ client and its tools; the framework brings everything around them:
 - **The tool pipeline**: every `tools/call` is checked against the session's
   permissions (re-read on every call), its scope checked, run detached so a
   disconnecting client can't leave it half done, retried once after renewing
-  a rejected credential, and logged with bounded, redacted arguments.
+  a rejected credential (unless the tool is `Effect::Additive`), and logged
+  with bounded, redacted arguments.
 - **The outbox** (optional): sessions can send their write calls to the user
   for approval. The user reviews, edits and approves or discards them in the
   dashboard; agents get `check_outbox` and `discard_outbox`. With Web Push,
@@ -73,7 +74,8 @@ impl Service for Notes {
     }
 
     // Optional: `refresh`, `classify`, `check_target`, `link_status`,
-    // `routes` (the service's sign-in and API), `background`.
+    // `routes` (the service's sign-in and API), `public_routes`, `start`,
+    // `background`, `shutdown`.
 }
 
 #[tokio::main]
@@ -101,7 +103,35 @@ The framework does not know how users prove who they are. A service's route
 checks that with its upstream service (a pasted token, an OAuth redirect, a
 multi-step login), then calls [`auth::sign_in`] with an [`auth::Profile`],
 which applies the allowlist, creates or updates the user and sets the
-dashboard cookie. Store the credential with [`links::LinkStore::put`].
+dashboard cookie. Store the credential with [`links::LinkStore::put`]
+(or [`links::LinkStore::put_keeping`] to keep secrets the re-link doesn't
+supply again).
+
+### Routes and CSRF
+
+[`Service::routes`] are mounted with the framework's CSRF guard, like its
+own dashboard API: a request that changes something (`POST`, `PUT`,
+`PATCH`, `DELETE`) is refused with `403` when its `Origin` is another
+site's, and with `400` when it has a body that is not `application/json`.
+The dashboard's own requests pass; a plain HTML form post does not.
+
+A route that must accept requests from elsewhere, such as an upstream
+webhook or a form-posted OAuth callback, goes in [`Service::public_routes`],
+which is mounted without the guard. Such a route authenticates requests
+itself (a signature, a single-use `state` from [`auth::attempts`]) and must
+not act on the dashboard cookie alone.
+
+### Credentials
+
+When the upstream service rejects a credential ([`Failure::Unauthorized`]),
+[`Service::refresh`] renews it once: the call runs again with the fresh one
+if its tool is not [`Effect::Additive`] (a call that may have partly
+happened is not repeated; the agent is told to check). `Ok(None)` from
+`refresh`, or a second rejection, flags the link `needs_relink`; an `Err`
+ends the call with a transient error and leaves the link alone. Hold
+[`links::LinkStore::lock`] while renewing, so concurrent calls renew once.
+[`Access::Unavailable`] tells the agent why the account can't be reached
+right now.
 
 ### Scopes
 
@@ -138,8 +168,21 @@ A database a service created before it used the framework is adopted once,
 in one transaction, by an [`migrate::Adoption`]: its `before` SQL reshapes
 the tables the framework shares with it, the framework's baseline creates
 what is missing, and its `after` SQL moves data in (e.g. a legacy link table
-into `links`). [`testing::schema`] compares an adopted database with a fresh
-one, so a test can prove they match.
+into `links`). The framework's and the service's migrations after their
+baselines run in the same transaction, so a failure leaves the legacy
+database as it was. [`testing::schema`] compares an adopted database with a
+fresh one, so a test can prove they match.
+
+### Deploying a port / adopting a database
+
+1. Take a `pg_dump` of the database first. There is no automatic rollback:
+   to go back to the old release, restore the dump.
+2. Stop the old container before starting the new image. Once the schema
+   is adopted the old release no longer works against it, and two
+   instances must not run side by side.
+3. Start the new image. Adoption runs once, at start, in one transaction:
+   either the database is adopted and fully migrated, or it is left as it
+   was and the server does not start (fix the cause and start again).
 
 ## Features
 

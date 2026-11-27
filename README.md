@@ -41,6 +41,19 @@ the tools; see the [crate docs](crates/mcp-backbone/README.md)), a `web/`
 dashboard on the package (see the [package docs](packages/dashboard/README.md)),
 a Dockerfile, Compose files for development and Dokploy, CI and Renovate.
 
+## Deploying a port / adopting a database
+
+A service that existed before it used mcp-backbone adopts its database
+once, when the new release first starts (see
+[Migrations](crates/mcp-backbone/README.md#migrations)):
+
+1. Take a `pg_dump` first. There is no automatic rollback; to go back to
+   the old release, restore the dump.
+2. Stop the old container before starting the new image: an old instance
+   breaks once the schema is adopted.
+3. Start the new image. Adoption runs once, in one transaction: the
+   database is either adopted and fully migrated or left as it was.
+
 ## Development
 
 ```sh
