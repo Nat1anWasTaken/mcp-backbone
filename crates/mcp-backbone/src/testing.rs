@@ -304,6 +304,8 @@ pub(crate) mod notes {
         pub unavailable: Option<String>,
         /// How many operations reached the upstream service, accepted or not.
         pub requests: usize,
+        /// Whether [`Service::start`] ran.
+        pub started: bool,
     }
 
     #[derive(Clone, Default)]
@@ -575,6 +577,27 @@ pub(crate) mod notes {
                 },
                 token_hash(&fresh),
             )))
+        }
+
+        fn routes(&self) -> Router<AppState<Self>> {
+            Router::new().route(
+                "/api/notes/ping",
+                axum::routing::post(|| async { "guarded" }),
+            )
+        }
+
+        fn public_routes(&self) -> Router<AppState<Self>> {
+            Router::new().route(
+                "/hooks/notes",
+                axum::routing::post(|body: String| async move { format!("got {body}") }),
+            )
+        }
+
+        async fn start(&self, core: &Core) -> anyhow::Result<()> {
+            // The database is there to use.
+            sqlx::query("SELECT 1").execute(&core.db).await?;
+            self.upstream.lock().unwrap().started = true;
+            Ok(())
         }
 
         fn classify(&self, error: &Error) -> Failure {

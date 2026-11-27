@@ -246,6 +246,23 @@ pub trait Service: Sized + Send + Sync + 'static {
         Router::new()
     }
 
+    /// Routes without the CSRF guard, for requests that come from elsewhere
+    /// and cannot be same-origin JSON, such as an upstream webhook or a
+    /// form-posted OAuth callback. They authenticate requests themselves
+    /// (a signature, a single-use `state`); never rely on the dashboard
+    /// cookie in them.
+    fn public_routes(&self) -> Router<AppState<Self>> {
+        Router::new()
+    }
+
+    /// Runs once the database is migrated, before the server serves
+    /// anything (and before [`Self::background`]), e.g. to set up what
+    /// needs the database pool. Failing stops the server from starting.
+    fn start(&self, core: &Core) -> impl Future<Output = anyhow::Result<()>> + Send {
+        let _ = core;
+        async { Ok(()) }
+    }
+
     /// Starts background work, such as renewing credentials, once the
     /// server is up.
     fn background(&self, state: &AppState<Self>) {

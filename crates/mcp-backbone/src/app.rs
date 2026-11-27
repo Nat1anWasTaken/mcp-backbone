@@ -91,7 +91,8 @@ impl<S: Service> App<S> {
         self.state(config, db).await
     }
 
-    /// The state, without touching the database's schema.
+    /// The state, without touching the database's schema. Runs
+    /// [`Service::start`].
     pub(crate) async fn state(
         self,
         config: Arc<Config>,
@@ -107,6 +108,10 @@ impl<S: Service> App<S> {
             core.push = Some(crate::push::Push::load(&core.db, &core.config).await?);
         }
         let registry = Registry::new(self.service.tools(), features.outbox);
+        self.service
+            .start(&core)
+            .await
+            .context("starting the service")?;
         Ok(AppState {
             core,
             service: Arc::new(self.service),
@@ -163,6 +168,7 @@ pub fn router<S: Service>(state: AppState<S>) -> Router {
             core.clone(),
             auth::csrf_guard,
         )))
+        .merge(state.service.public_routes())
         .route("/api/{*rest}", axum::routing::any(api::not_found))
         .merge(mcp::router(state.clone()))
         .fallback_service(web::service(&core.config.web_dist))

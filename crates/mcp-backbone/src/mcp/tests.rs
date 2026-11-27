@@ -766,3 +766,30 @@ async fn services_can_say_why_the_account_is_unavailable(db: PgPool) {
         Err(crate::upstream::CallError::Unavailable(message)) if message == "Notes is down for maintenance."
     ));
 }
+
+#[sqlx::test(migrations = false)]
+async fn services_start_on_the_database(db: PgPool) {
+    let h = Harness::new(db).await;
+    assert!(h.service().upstream.lock().unwrap().started);
+}
+
+#[sqlx::test(migrations = false)]
+async fn public_routes_skip_the_csrf_guard(db: PgPool) {
+    let h = Harness::new(db).await;
+    let cross_origin_form = |uri: &str| {
+        axum::http::Request::post(uri)
+            .header("origin", "https://upstream.example")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from("event=ping"))
+            .unwrap()
+    };
+    // The service's own routes are guarded.
+    let guarded = send(&h.app, cross_origin_form("/api/notes/ping")).await;
+    assert_eq!(guarded.status.as_u16(), 403);
+    let same_origin = dashboard_request(Method::POST, "/api/notes/ping", &h.cookie, None);
+    assert_eq!(send(&h.app, same_origin).await.body, b"guarded");
+    // Its public routes are not.
+    let public = send(&h.app, cross_origin_form("/hooks/notes")).await;
+    assert_eq!(public.status.as_u16(), 200);
+    assert_eq!(public.body, b"got event=ping");
+}
