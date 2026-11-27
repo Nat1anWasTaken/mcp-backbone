@@ -7,7 +7,7 @@ that are released together with the same version:
 | | |
 | --- | --- |
 | [`mcp-backbone`](crates/mcp-backbone) on crates.io | The server: OAuth 2.1 for MCP clients, dashboard sessions, the tool pipeline and permission policy, the call log, the approval outbox, Web Push, linked accounts and migrations. A service implements one trait. |
-| [`@nat1anwastaken/mcp-backbone-dashboard`](packages/dashboard) on npm | The dashboard: sign-in shell, connected agents and their permissions, the outbox, the activity log and notifications, configured with the service's name, sign-in and extra pages. |
+| [`@nat1an/mcp-backbone-dashboard`](packages/dashboard) on npm | The dashboard: sign-in shell, connected agents and their permissions, the outbox, the activity log and notifications, configured with the service's name, sign-in and extra pages. |
 
 Fixing a bug here fixes it in every service with a dependency update;
 [Renovate](#keeping-services-up-to-date) opens and merges those for you.
@@ -34,7 +34,7 @@ http notes http://localhost:8080/mcp`).
 1. A Rust crate depending on `mcp-backbone`, with a `Service` impl: the
    upstream account, the tools, and a sign-in route. See the
    [crate docs](crates/mcp-backbone/README.md).
-2. A `web/` app depending on `@nat1anwastaken/mcp-backbone-dashboard`:
+2. A `web/` app depending on `@nat1an/mcp-backbone-dashboard`:
    `mountDashboard({ name, login, … })`, one line of Vite config and two of
    CSS. See the [package docs](packages/dashboard/README.md).
 3. A Dockerfile building both, the dashboard into `WEB_DIST`.

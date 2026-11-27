@@ -4,6 +4,7 @@ import {
   Card,
   CardContent,
   CardDescription,
+  CardFooter,
   CardHeader,
   CardTitle,
 } from "../components/ui/card"
@@ -14,7 +15,10 @@ export function LoginPage() {
   const config = useDashboardConfig()
   const Login = config.login
   return (
-    <LoginShell description={config.loginDescription}>
+    <LoginShell
+      description={config.loginDescription}
+      footer={config.loginFooter}
+    >
       <Login />
     </LoginShell>
   )
@@ -23,9 +27,11 @@ export function LoginPage() {
 /** A centered card with the service's logo and name, for sign-in steps. */
 export function LoginShell({
   description,
+  footer,
   children,
 }: {
   description?: ReactNode
+  footer?: ReactNode
   children: ReactNode
 }) {
   const config = useDashboardConfig()
@@ -45,7 +51,12 @@ export function LoginShell({
           </CardTitle>
           {description && <CardDescription>{description}</CardDescription>}
         </CardHeader>
-        <CardContent>{children}</CardContent>
+        <CardContent className="gap-4 flex flex-col">{children}</CardContent>
+        {footer && (
+          <CardFooter>
+            <p className="text-xs text-muted-foreground">{footer}</p>
+          </CardFooter>
+        )}
       </Card>
     </div>
   )

@@ -6,7 +6,7 @@
       "groupName": "mcp-backbone",
       "matchPackageNames": [
         "mcp-backbone",
-        "@nat1anwastaken/mcp-backbone-dashboard"
+        "@nat1an/mcp-backbone-dashboard"
       ],
       "rangeStrategy": "bump",
       "schedule": [
@@ -17,7 +17,7 @@
     {
       "matchPackageNames": [
         "mcp-backbone",
-        "@nat1anwastaken/mcp-backbone-dashboard"
+        "@nat1an/mcp-backbone-dashboard"
       ],
       "matchUpdateTypes": [
         "patch"
@@ -28,7 +28,7 @@
     {
       "matchPackageNames": [
         "mcp-backbone",
-        "@nat1anwastaken/mcp-backbone-dashboard"
+        "@nat1an/mcp-backbone-dashboard"
       ],
       "matchUpdateTypes": [
         "minor"

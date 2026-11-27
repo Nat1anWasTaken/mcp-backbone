@@ -5,9 +5,9 @@ import {
   ErrorAlert,
   mountDashboard,
   nextPath,
-} from "@nat1anwastaken/mcp-backbone-dashboard"
-import { Button } from "@nat1anwastaken/mcp-backbone-dashboard/ui/button"
-import { Input } from "@nat1anwastaken/mcp-backbone-dashboard/ui/input"
+} from "@nat1an/mcp-backbone-dashboard"
+import { Button } from "@nat1an/mcp-backbone-dashboard/ui/button"
+import { Input } from "@nat1an/mcp-backbone-dashboard/ui/input"
 
 import "./index.css"
 

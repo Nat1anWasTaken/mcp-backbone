@@ -168,7 +168,7 @@ importers:
 
   examples/notes/web:
     dependencies:
-      '@nat1anwastaken/mcp-backbone-dashboard':
+      '@nat1an/mcp-backbone-dashboard':
         specifier: workspace:*
         version: link:../../../packages/dashboard
       '@tanstack/react-query':

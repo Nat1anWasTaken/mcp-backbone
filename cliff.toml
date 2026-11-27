@@ -6,7 +6,7 @@ header = """
 # Changelog
 
 Every release of the `mcp-backbone` crate and the
-`@nat1anwastaken/mcp-backbone-dashboard` package, which share a version.\n
+`@nat1an/mcp-backbone-dashboard` package, which share a version.\n
 """
 body = """
 {% if version %}\

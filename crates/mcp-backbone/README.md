@@ -26,7 +26,7 @@ client and its tools; the framework brings everything around them:
   used the framework.
 
 The dashboard itself is the npm package
-[`@nat1anwastaken/mcp-backbone-dashboard`](https://www.npmjs.com/package/@nat1anwastaken/mcp-backbone-dashboard),
+[`@nat1an/mcp-backbone-dashboard`](https://www.npmjs.com/package/@nat1an/mcp-backbone-dashboard),
 released with the same version.
 
 ## A service

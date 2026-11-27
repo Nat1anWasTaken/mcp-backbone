@@ -1,13 +1,13 @@
 import { cn } from "cn"
 import { Outlet, useMatches } from "react-router"
 
-import { TriangleAlertIcon } from "lucide-react"
+import { CircleAlertIcon, TriangleAlertIcon } from "lucide-react"
 
 import { useDashboardConfig } from "../config"
 import { useSignedInMe } from "../hooks/use-me"
 import { linkHealth } from "../lib/link-health"
 import { AppSidebar } from "./app-sidebar"
-import { Alert, AlertDescription, AlertTitle } from "./ui/alert"
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "./ui/alert"
 import { RequireAuth } from "./require-auth"
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "./ui/sidebar"
 
@@ -44,20 +44,22 @@ export function AppLayout() {
   )
 }
 
-/** Says so when the user's link needs attention. */
+/** Says so when the user's link needs attention: an error when it does not
+ * work, a notice when it works but will not for long. */
 function LinkBanner() {
   const config = useDashboardConfig()
   const health = linkHealth(config, useSignedInMe())
-  if (health.ok) {
+  if (health.ok && !health.title) {
     return null
   }
   return (
-    <Alert variant="destructive">
-      <TriangleAlertIcon />
+    <Alert variant={health.ok ? "default" : "destructive"}>
+      {health.ok ? <TriangleAlertIcon /> : <CircleAlertIcon />}
       <AlertTitle>{health.title}</AlertTitle>
       {health.description && (
         <AlertDescription>{health.description}</AlertDescription>
       )}
+      {health.action && <AlertAction>{health.action}</AlertAction>}
     </Alert>
   )
 }

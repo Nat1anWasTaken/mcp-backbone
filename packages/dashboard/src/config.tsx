@@ -22,10 +22,12 @@ export type NavItem = {
 
 /** How healthy the user's link is, for banners and the consent screen. */
 export type LinkHealth = {
+  /** False shows the banner; true with a title shows it as a notice. */
   ok: boolean
-  /** Shown when not ok. */
   title?: string
   description?: ReactNode
+  /** E.g. a "Re-link" button, beside the banner's text. */
+  action?: ReactNode
 }
 
 /** Renders parts of a tool call specially, by tool name. */
@@ -86,6 +88,8 @@ export type DashboardConfig = {
   login: ComponentType
   /** Short line under the login title. */
   loginDescription?: ReactNode
+  /** Small print under the sign-in. */
+  loginFooter?: ReactNode
   /** How the sidebar shows the user. */
   userDisplay?: (user: User) => {
     name: string

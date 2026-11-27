@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@nat1anwastaken/mcp-backbone-dashboard": "workspace:*",
+    "@nat1an/mcp-backbone-dashboard": "workspace:*",
     "@tanstack/react-query": "^5.104.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
