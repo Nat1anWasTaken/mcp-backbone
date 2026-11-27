@@ -296,6 +296,14 @@ pub(crate) mod notes {
         pub notes: BTreeMap<u64, Note>,
         pub accepted_token: Option<String>,
         pub refreshes: usize,
+        /// Refreshing fails, as when the token endpoint is down.
+        pub refresh_fails: bool,
+        /// Every token is rejected, even a freshly renewed one.
+        pub rejects_everything: bool,
+        /// What [`Service::account`] says when the account can't be reached.
+        pub unavailable: Option<String>,
+        /// How many operations reached the upstream service, accepted or not.
+        pub requests: usize,
     }
 
     #[derive(Clone, Default)]
@@ -326,7 +334,10 @@ pub(crate) mod notes {
 
         fn with<T>(&self, f: impl FnOnce(&mut Upstream) -> Result<T, Error>) -> Result<T, Error> {
             let mut upstream = self.upstream.lock().unwrap();
-            if upstream.accepted_token.as_deref() != Some(&self.token) {
+            upstream.requests += 1;
+            if upstream.rejects_everything
+                || upstream.accepted_token.as_deref() != Some(&self.token)
+            {
                 return Err(Error::Unauthorized);
             }
             f(&mut upstream)
@@ -502,6 +513,9 @@ pub(crate) mod notes {
         }
 
         async fn account(&self, core: &Core, user_id: Uuid) -> anyhow::Result<Access<Account>> {
+            if let Some(message) = self.upstream.lock().unwrap().unavailable.clone() {
+                return Ok(Access::Unavailable(message));
+            }
             let Some(link) = LinkStore::new(core).load(user_id).await? else {
                 return Ok(Access::NotLinked);
             };
@@ -537,6 +551,9 @@ pub(crate) mod notes {
             }
             let fresh = {
                 let mut upstream = self.upstream.lock().unwrap();
+                if upstream.refresh_fails {
+                    anyhow::bail!("the token endpoint is down");
+                }
                 upstream.refreshes += 1;
                 let fresh = format!("fresh-{}", upstream.refreshes);
                 upstream.accepted_token = Some(fresh.clone());
@@ -637,6 +654,12 @@ pub(crate) mod notes {
         /// Makes the upstream reject every token until the next refresh.
         pub fn revoke_token(&self) {
             self.upstream.lock().unwrap().accepted_token = None;
+        }
+
+        /// Makes refreshing fail (as when the token endpoint is down) or
+        /// work again.
+        pub fn fail_refreshes(&self, fail: bool) {
+            self.upstream.lock().unwrap().refresh_fails = fail;
         }
     }
 

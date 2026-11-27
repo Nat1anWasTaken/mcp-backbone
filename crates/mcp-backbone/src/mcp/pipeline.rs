@@ -176,29 +176,73 @@ pub(crate) async fn admit<S: Service>(
 ) -> Result<Linked<S::Account>, Stop> {
     policy::check_tool(session, tool, state.info.name)?;
     let service = &state.service;
-    let linked = match service.account(&state.core, principal.user_id).await {
+    let user_id = principal.user_id;
+    let linked = match service.account(&state.core, user_id).await {
         Ok(Access::Ready(linked)) => linked,
         Ok(Access::NotLinked) => return Err(Stop::error(service.not_linked_message(state))),
         Ok(Access::NeedsRelink) => return Err(Stop::error(service.relink_message(state))),
+        Ok(Access::Unavailable(message)) => {
+            tracing::warn!(%user_id, %message, "the account is unavailable");
+            return Err(Stop::error(message));
+        }
         Err(err) => {
             tracing::error!(error = ?err, "loading the user's account");
             return Err(Stop::error("internal error"));
         }
     };
-    if session.scope.is_restricted() {
-        let checked = service
-            .check_target(&linked.account, &session.scope, request.target())
-            .await;
-        match checked {
-            Ok(()) => {}
-            Err(Refusal::Stop(stop)) => return Err(stop),
-            Err(Refusal::Upstream(err)) => {
-                let token_hash = linked.token_hash.as_deref();
-                return Err(failed(state, principal.user_id, token_hash, &err).await);
-            }
+    if !session.scope.is_restricted() {
+        return Ok(linked);
+    }
+    let scope = &session.scope;
+    let err = match service
+        .check_target(&linked.account, scope, request.target())
+        .await
+    {
+        Ok(()) => return Ok(linked),
+        Err(Refusal::Stop(stop)) => return Err(stop),
+        Err(Refusal::Upstream(err)) => err,
+    };
+    let stale = linked.token_hash.as_deref();
+    if service.classify(&err) != Failure::Unauthorized || !service.can_refresh() {
+        return Err(failed(state, user_id, stale, &err).await);
+    }
+    // The check was rejected with a stale credential: renew it once and
+    // check again, so the call runs with what was checked.
+    let Some(fresh) = renew(state, user_id, stale).await? else {
+        return Err(failed(state, user_id, stale, &err).await);
+    };
+    match service
+        .check_target(&fresh.account, scope, request.target())
+        .await
+    {
+        Ok(()) => Ok(fresh),
+        Err(Refusal::Stop(stop)) => Err(stop),
+        Err(Refusal::Upstream(err)) => {
+            Err(failed(state, user_id, fresh.token_hash.as_deref(), &err).await)
         }
     }
-    Ok(linked)
+}
+
+/// Renews the credential hashed `stale_hash` after the upstream service
+/// rejected it: a fresh account, or `None` when the credential is gone.
+/// Fails with a transient error, leaving the link as it is, when renewing
+/// failed for now.
+async fn renew<S: Service>(
+    state: &AppState<S>,
+    user_id: Uuid,
+    stale_hash: Option<&str>,
+) -> Result<Option<Linked<S::Account>>, Stop> {
+    state
+        .service
+        .refresh(state, user_id, stale_hash)
+        .await
+        .map_err(|err| {
+            tracing::error!(%user_id, error = ?err, "renewing the credential");
+            Stop::error(format!(
+                "Couldn't renew the user's sign-in with {} just now; try again shortly.",
+                state.info.name
+            ))
+        })
 }
 
 /// What an upstream failure tells the agent, flagging the link when the
@@ -239,7 +283,10 @@ async fn refuse<S: Service>(
 
 /// Runs an admitted call of the tool `name` that is logged as `running`
 /// under `id`. When the upstream service rejects the credential and the
-/// service can renew it, the call runs once more with the renewed one.
+/// service can renew it, the call runs once more with the renewed one if the
+/// tool is [retry-safe](Tool::retry_safe), and otherwise ends saying it was
+/// not repeated. When renewing fails for now, the call ends with a
+/// transient error and the link is left as it is.
 /// Returns the tool result and the call as logged.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute<S: Service>(
@@ -253,16 +300,21 @@ pub(crate) async fn execute<S: Service>(
     started: Instant,
 ) -> (CallToolResult, sqlx::Result<ToolCall>) {
     let service = &state.service;
-    let retry = service.can_refresh().then(|| request.stored_arguments());
+    let retry_safe = state.registry.find(name).is_some_and(Tool::retry_safe);
+    let retry = (service.can_refresh() && retry_safe).then(|| request.stored_arguments());
     let scope = session.scope.0;
     let mut token_hash = linked.token_hash;
     let mut outcome = request.run(linked.account, scope.clone()).await;
     if let Err(err) = &outcome
         && service.classify(err) == Failure::Unauthorized
-        && let Some(args) = retry
+        && service.can_refresh()
     {
-        match service.refresh(state, user_id, token_hash.as_deref()).await {
-            Ok(Some(fresh)) => {
+        let fresh = match renew(state, user_id, token_hash.as_deref()).await {
+            Ok(fresh) => fresh,
+            Err(stop) => return abort(state, id, stop, started).await,
+        };
+        match (fresh, retry) {
+            (Some(fresh), Some(args)) => {
                 let retried = state
                     .registry
                     .find(name)
@@ -272,8 +324,17 @@ pub(crate) async fn execute<S: Service>(
                     outcome = request.run(fresh.account, scope).await;
                 }
             }
-            Ok(None) => {}
-            Err(err) => tracing::error!(%user_id, error = ?err, "renewing the credential"),
+            (Some(_), None) => {
+                let stop = Stop::error(format!(
+                    "{} rejected the user's sign-in partway through this call. The sign-in \
+                     has been renewed, but the call was not repeated because part of it may \
+                     have taken effect; check before calling it again.",
+                    state.info.name
+                ));
+                return abort(state, id, stop, started).await;
+            }
+            // The credential is gone: flagged below.
+            (None, _) => {}
         }
     }
     match outcome {

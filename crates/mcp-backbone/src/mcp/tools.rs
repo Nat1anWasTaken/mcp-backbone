@@ -63,6 +63,9 @@ pub struct Tool<S: Service> {
     pub title: &'static str,
     pub description: &'static str,
     pub kind: Kind,
+    /// What the tool does to the account.
+    #[serde(skip)]
+    pub effect: Effect,
     /// A write that removes or replaces something the user cannot get back.
     pub destructive: bool,
     /// For grouping in the dashboard, e.g. the API area it belongs to.
@@ -283,6 +286,15 @@ impl<S: Service> Tool<S> {
         self.definition.clone()
     }
 
+    /// Whether a call may run again after the upstream service rejected the
+    /// credential and it was renewed: every tool but an
+    /// [`Effect::Additive`] one, which could have done part of its work
+    /// before the rejection (uploaded a file, then failed to send it) and
+    /// would do it twice.
+    pub fn retry_safe(&self) -> bool {
+        self.effect != Effect::Additive
+    }
+
     pub(crate) fn is_builtin(&self) -> bool {
         !matches!(self.action, Action::Service(_))
     }
@@ -301,6 +313,7 @@ impl<S: Service> Tool<S> {
             title,
             description,
             kind: effect.kind(),
+            effect,
             destructive: effect == Effect::Destructive,
             group: None,
             input_schema: definition.input_schema.clone(),
@@ -394,6 +407,7 @@ impl<S: Service> ToolSpec<S> {
             title,
             description,
             kind: effect.kind(),
+            effect,
             destructive: effect == Effect::Destructive,
             group,
             input_schema: definition.input_schema.clone(),

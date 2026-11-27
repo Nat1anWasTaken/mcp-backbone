@@ -608,3 +608,161 @@ async fn dashboard_endpoints_can_call_upstream_too(db: PgPool) {
     assert_eq!(h.state.call(h.user_id, list).await.unwrap(), 1);
     assert_eq!(h.service().upstream.lock().unwrap().refreshes, 1);
 }
+
+#[sqlx::test(migrations = false)]
+async fn transient_refresh_failures_leave_the_link_alone(db: PgPool) {
+    use crate::{error::AppError, upstream::CallError};
+
+    let h = Harness::new(db).await;
+    h.link("old", true).await;
+    h.service().revoke_token();
+    h.service().fail_refreshes(true);
+
+    let result = h.call("list_notes", json!({})).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(
+        text(&result),
+        "Couldn't renew the user's sign-in with Notes just now; try again shortly."
+    );
+    let logged = h.last_call().await;
+    assert_eq!(logged["status"], "error");
+    let link = LinkStore::new(&h.state)
+        .load(h.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.status, LinkState::Ok);
+    assert_eq!(link.last_error, None);
+
+    // Dashboard calls end the same way, as a 503.
+    let count = |account: crate::testing::notes::Account| async move { account.count().await };
+    let err = h.state.call(h.user_id, count).await.unwrap_err();
+    assert!(matches!(&err, CallError::Unavailable(message) if message.contains("try again")));
+    let response = axum::response::IntoResponse::into_response(AppError::from(err));
+    assert_eq!(response.status().as_u16(), 503);
+    let link = LinkStore::new(&h.state).status(h.user_id).await.unwrap();
+    assert_eq!(link.unwrap().status, LinkState::Ok);
+
+    // Once renewing works again, so do calls.
+    h.service().fail_refreshes(false);
+    let result = h.call("list_notes", json!({})).await;
+    assert_eq!(result["isError"], false, "{result}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_rejection_after_a_refresh_needs_a_relink(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("old", true).await;
+    h.service().upstream.lock().unwrap().rejects_everything = true;
+
+    let result = h.call("list_notes", json!({})).await;
+    assert!(text(&result).contains("no longer accepts the user's sign-in"));
+    assert_eq!(h.service().upstream.lock().unwrap().refreshes, 1);
+    let link = LinkStore::new(&h.state)
+        .load(h.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.token_hash, token_hash("fresh-1"));
+    assert_eq!(link.status, LinkState::NeedsRelink);
+}
+
+#[sqlx::test(migrations = false)]
+async fn additive_tools_are_not_repeated_after_a_refresh(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("old", true).await;
+    h.service().revoke_token();
+
+    let result = h
+        .call("create_note", json!({ "folder": "work", "text": "once" }))
+        .await;
+    assert_eq!(result["isError"], true);
+    assert!(text(&result).contains("was not repeated"), "{result}");
+    {
+        let upstream = h.service().upstream.lock().unwrap();
+        assert_eq!(upstream.requests, 1, "ran only once");
+        assert_eq!(upstream.refreshes, 1);
+        assert!(upstream.notes.is_empty());
+    }
+    // The renewed credential is kept, so the next call works.
+    let link = LinkStore::new(&h.state)
+        .load(h.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.token_hash, token_hash("fresh-1"));
+    assert_eq!(link.status, LinkState::Ok);
+    let result = h
+        .call("create_note", json!({ "folder": "work", "text": "once" }))
+        .await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(h.service().upstream.lock().unwrap().notes.len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn scope_checks_are_retried_after_a_refresh(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("old", true).await;
+    let work = h.service().add_note("work", "shared");
+    h.patch_session(json!({ "scope": { "only": ["work"] } }))
+        .await;
+    h.service().revoke_token();
+
+    // Checking the note's folder is rejected, renewed and checked again.
+    let result = h.call("get_note", json!({ "id": work })).await;
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["text"], "shared");
+    assert_eq!(h.service().upstream.lock().unwrap().refreshes, 1);
+    let link = LinkStore::new(&h.state)
+        .load(h.user_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(link.status, LinkState::Ok);
+
+    // A transient failure to renew leaves the link alone.
+    h.service().revoke_token();
+    h.service().fail_refreshes(true);
+    let result = h.call("get_note", json!({ "id": work })).await;
+    assert!(text(&result).starts_with("Couldn't renew the user's sign-in"));
+    let link = LinkStore::new(&h.state).status(h.user_id).await.unwrap();
+    assert_eq!(link.unwrap().status, LinkState::Ok);
+
+    // A credential that is gone is flagged.
+    h.service().fail_refreshes(false);
+    LinkStore::new(&h.state)
+        .put(
+            h.user_id,
+            &crate::links::NewLink {
+                secrets: &[("access_token", "unrefreshable")],
+                token_hash: token_hash("unrefreshable"),
+                expires_at: None,
+                metadata: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    let result = h.call("get_note", json!({ "id": work })).await;
+    assert!(text(&result).contains("no longer accepts the user's sign-in"));
+    let link = LinkStore::new(&h.state).status(h.user_id).await.unwrap();
+    assert_eq!(link.unwrap().status, LinkState::NeedsRelink);
+}
+
+#[sqlx::test(migrations = false)]
+async fn services_can_say_why_the_account_is_unavailable(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("good", false).await;
+    h.service().upstream.lock().unwrap().unavailable =
+        Some("Notes is down for maintenance.".into());
+
+    let result = h.call("whoami", json!({})).await;
+    assert_eq!(result["isError"], true);
+    assert_eq!(text(&result), "Notes is down for maintenance.");
+    assert_eq!(h.last_call().await["status"], "error");
+
+    let count = |account: crate::testing::notes::Account| async move { account.count().await };
+    assert!(matches!(
+        h.state.call(h.user_id, count).await,
+        Err(crate::upstream::CallError::Unavailable(message)) if message == "Notes is down for maintenance."
+    ));
+}

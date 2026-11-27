@@ -74,6 +74,11 @@ pub enum Access<A> {
     NotLinked,
     /// The upstream service rejects the stored credential.
     NeedsRelink,
+    /// The account can't be reached right now, for a reason the service
+    /// knows (e.g. the upstream service is down). The message goes to the
+    /// agent (or the dashboard) and the call is logged as an error; the
+    /// link is left as it is.
+    Unavailable(String),
 }
 
 /// How a failed upstream call ends.
@@ -152,7 +157,21 @@ pub trait Service: Sized + Send + Sync + 'static {
 
     /// After the upstream service rejected the credential hashed
     /// `stale_hash`: a fresh account, if the credential could be renewed.
-    /// The call then runs once more with it.
+    ///
+    /// - `Ok(Some(fresh))`: the call runs once more with it (tools that are
+    ///   not [`Effect::Additive`](crate::Effect::Additive) only; see
+    ///   [`Tool::retry_safe`](crate::Tool::retry_safe)), and a scope check
+    ///   that was rejected is redone with it.
+    /// - `Ok(None)`: the credential is really gone; the link is flagged
+    ///   `needs_relink`.
+    /// - `Err(_)`: renewing failed for now (e.g. the upstream service is
+    ///   down); the call ends with a transient error and the link is left
+    ///   as it is.
+    ///
+    /// Concurrent calls may refresh at once; serialize with
+    /// [`LinkStore::lock`](crate::links::LinkStore::lock) and reload the link
+    /// under it, using the stored credential if it no longer has
+    /// `stale_hash` (another call renewed it already).
     fn refresh(
         &self,
         core: &Core,
