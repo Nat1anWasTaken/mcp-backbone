@@ -1,0 +1,34 @@
+#![doc = include_str!("../README.md")]
+
+pub mod api;
+mod app;
+pub mod auth;
+pub mod config;
+pub mod crypto;
+pub mod error;
+pub mod links;
+pub mod mcp;
+pub mod migrate;
+pub mod net;
+pub mod oauth;
+#[cfg(feature = "push")]
+pub mod push;
+pub mod service;
+pub mod sessions;
+pub mod state;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+pub mod web;
+
+pub use app::{App, router, start_background};
+pub use config::Config;
+pub use error::{AppError, AppResult};
+pub use mcp::{Effect, NoArgs, Output, Stop, Targets, Tool};
+pub use service::{Access, Failure, Info, Linked, NoScope, Refusal, Scope, Service};
+pub use state::{AppState, Core};
+
+// Re-exported for services' convenience and for `service_migrator!`.
+pub use axum;
+pub use rmcp;
+pub use schemars;
+pub use sqlx;

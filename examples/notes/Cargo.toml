@@ -1,0 +1,10 @@
+[package]
+name = "notes-mcp"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+mcp-backbone.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
