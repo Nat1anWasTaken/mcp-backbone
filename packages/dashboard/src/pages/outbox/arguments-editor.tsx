@@ -30,7 +30,12 @@ type PropertySchema = {
   title?: string
   description?: string
   enum?: unknown[]
+  const?: unknown
   maxLength?: number
+  $ref?: string
+  anyOf?: PropertySchema[]
+  oneOf?: PropertySchema[]
+  allOf?: PropertySchema[]
 }
 
 type FieldKind =
@@ -39,10 +44,89 @@ type FieldKind =
 /** Strings longer than this are edited in a text area. */
 const LONG_TEXT_CHARS = 80
 
+/** Schemas nested deeper than this are left as they are. */
+const MAX_SCHEMA_DEPTH = 8
+
 function schemaOf(tool: ToolInfo | undefined, key: string): PropertySchema {
-  const properties = tool?.input_schema.properties as
+  const root = tool?.input_schema
+  const properties = root?.properties as
     Record<string, PropertySchema> | undefined
-  return properties?.[key] ?? {}
+  return resolve(root, properties?.[key] ?? {}, 0)
+}
+
+/** `schema` without the keys that combine or point at other schemas. */
+function own(schema: PropertySchema): PropertySchema {
+  const rest = { ...schema }
+  delete rest.$ref
+  delete rest.anyOf
+  delete rest.oneOf
+  delete rest.allOf
+  return rest
+}
+
+/** The definition a local `$ref` (`#/$defs/…` or `#/definitions/…`) names. */
+function lookup(
+  root: Record<string, unknown> | undefined,
+  ref: string
+): PropertySchema | undefined {
+  const match = /^#\/(\$defs|definitions)\/([^/]+)$/.exec(ref)
+  if (!match || !root) return undefined
+  const defs = root[match[1]] as Record<string, PropertySchema> | undefined
+  const name = decodeURIComponent(match[2])
+    .replaceAll("~1", "/")
+    .replaceAll("~0", "~")
+  return defs?.[name]
+}
+
+function isNull(schema: PropertySchema): boolean {
+  const types = typesOf(schema)
+  return (
+    (types.length === 1 && types[0] === "null") ||
+    (schema.const === null && types.length <= 1)
+  )
+}
+
+/**
+ * The schema of one argument as the editor reads it: local `$ref`s (where
+ * schemars puts enums) followed, an `Option`'s `anyOf` with `null` reduced
+ * to the other schema, and `oneOf`/`anyOf` of string constants (documented
+ * enum variants) read as an `enum`. The argument's own title and
+ * description win over the definition's.
+ */
+function resolve(
+  root: Record<string, unknown> | undefined,
+  schema: PropertySchema,
+  depth: number
+): PropertySchema {
+  if (depth > MAX_SCHEMA_DEPTH) return schema
+  let resolved = schema
+  if (schema.$ref) {
+    const target = lookup(root, schema.$ref)
+    if (target) {
+      resolved = { ...resolve(root, target, depth + 1), ...own(schema) }
+    }
+  }
+  if (resolved.allOf?.length === 1) {
+    resolved = {
+      ...resolve(root, resolved.allOf[0], depth + 1),
+      ...own(resolved),
+    }
+  }
+  const alternatives = resolved.anyOf ?? resolved.oneOf
+  if (!alternatives) return resolved
+  const options = alternatives
+    .map((option) => resolve(root, option, depth + 1))
+    .filter((option) => !isNull(option))
+  const values = options.flatMap((option) =>
+    option.const !== undefined ? [option.const] : (option.enum ?? [undefined])
+  )
+  if (values.length > 0 && values.every((v) => typeof v === "string")) {
+    return { ...own(resolved), type: "string", enum: values }
+  }
+  if (options.length === 1) {
+    return { ...options[0], ...own(resolved) }
+  }
+  return resolved
 }
 
 function typesOf(schema: PropertySchema): string[] {
