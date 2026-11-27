@@ -1,0 +1,13 @@
+[template]
+cargo_generate_version = ">=0.21"
+ignore = ["target", "web/node_modules", "web/dist"]
+
+[placeholders.service_name]
+type = "string"
+prompt = "What do people call the upstream product (e.g. Notion)?"
+regex = "^.+$"
+
+[placeholders.service_slug]
+type = "string"
+prompt = "Its short lowercase name: the OAuth scope and MCP server name (e.g. notion)"
+regex = "^[a-z][a-z0-9]*$"

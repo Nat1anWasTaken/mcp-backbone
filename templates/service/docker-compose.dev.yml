@@ -1,0 +1,14 @@
+# Local development database: `docker compose -f docker-compose.dev.yml up -d`
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: {{crate_name}}
+      POSTGRES_PASSWORD: {{crate_name}}
+      POSTGRES_DB: {{crate_name}}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+volumes:
+  pgdata:

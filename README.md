@@ -31,13 +31,15 @@ http notes http://localhost:8080/mcp`).
 
 ## A new service
 
-1. A Rust crate depending on `mcp-backbone`, with a `Service` impl: the
-   upstream account, the tools, and a sign-in route. See the
-   [crate docs](crates/mcp-backbone/README.md).
-2. A `web/` app depending on `@nat1an/mcp-backbone-dashboard`:
-   `mountDashboard({ name, login, … })`, one line of Vite config and two of
-   CSS. See the [package docs](packages/dashboard/README.md).
-3. A Dockerfile building both, the dashboard into `WEB_DIST`.
+```sh
+cargo generate Nat1anWasTaken/mcp-backbone templates/service --name notion-mcp
+```
+
+asks for the product's name and slug and writes a working service: a Rust
+crate with a `Service` impl to fill in (the upstream account, the sign-in,
+the tools; see the [crate docs](crates/mcp-backbone/README.md)), a `web/`
+dashboard on the package (see the [package docs](packages/dashboard/README.md)),
+a Dockerfile, Compose files for development and Dokploy, CI and Renovate.
 
 ## Development
 

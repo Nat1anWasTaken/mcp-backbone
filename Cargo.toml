@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/mcp-backbone", "examples/notes"]
+# A cargo-generate template, with placeholders; not buildable as is.
+exclude = ["templates"]
 
 [workspace.package]
 version = "0.1.0"

@@ -92,3 +92,43 @@ jobs:
       - run: ./scripts/e2e.sh
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+
+  template:
+    name: Service template
+    runs-on: ubuntu-latest
+    env:
+      # Shares the build cache with this repo's own jobs.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-generate
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Generate a service
+        run: |
+          cargo generate --path templates/service --name demo-mcp \
+            --define service_name="Demo Service" --define service_slug=demo \
+            --destination "$RUNNER_TEMP" --vcs none --silent --no-workspace
+      - name: Check its crate against this checkout
+        working-directory: ${{ runner.temp }}/demo-mcp
+        run: |
+          mkdir -p .cargo
+          printf '[patch.crates-io]\nmcp-backbone = { path = "%s" }\n' "$GITHUB_WORKSPACE/crates/mcp-backbone" > .cargo/config.toml
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+      - name: Build its dashboard against this checkout
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter ./packages/dashboard build
+          cd "$RUNNER_TEMP/demo-mcp/web"
+          printf 'overrides:\n  "@nat1an/mcp-backbone-dashboard": link:%s\n' "$GITHUB_WORKSPACE/packages/dashboard" >> pnpm-workspace.yaml
+          pnpm install --no-frozen-lockfile
+          pnpm build

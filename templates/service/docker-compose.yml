@@ -1,0 +1,41 @@
+# Production stack for Dokploy. Dokploy writes the service's environment to
+# .env next to this file; see .env.example for the variables.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    # Lets in-flight tool calls finish and get logged on shutdown.
+    stop_grace_period: 30s
+    env_file: .env
+    environment:
+      DATABASE_URL: postgres://{{crate_name}}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/{{crate_name}}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "8080"
+    networks:
+      - default
+      - dokploy-network
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: {{crate_name}}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: {{crate_name}}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U {{crate_name}} -d {{crate_name}}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
+
+networks:
+  dokploy-network:
+    external: true
