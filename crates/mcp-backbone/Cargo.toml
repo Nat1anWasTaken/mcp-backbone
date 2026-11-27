@@ -49,3 +49,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 web-push-native = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

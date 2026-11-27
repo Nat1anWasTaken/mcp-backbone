@@ -1,0 +1,112 @@
+name: Release
+
+# One click: Actions → Release → Run workflow. Bumps the crate and the npm
+# package to the same version, updates CHANGELOG.md, tags, publishes both,
+# and creates the GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Which part of the version to bump (`current` releases it as is)
+        type: choice
+        options: [patch, minor, major, current]
+        default: patch
+      prerelease:
+        description: Prerelease id, e.g. `rc` (leave empty for a stable release)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      # Trusted publishing to crates.io and npm.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+          registry-url: https://registry.npmjs.org
+
+      - name: Bump the version
+        id: version
+        run: |
+          version=$(node scripts/bump-version.mjs "${{ inputs.bump }}" ${{ inputs.prerelease }})
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse "v$version" >/dev/null 2>&1; then
+            echo "::error::v$version is already tagged"
+            exit 1
+          fi
+          cargo update --workspace
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: git-cliff
+      - name: Update the changelog
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          git cliff --unreleased --tag "$tag" --strip all -o "$RUNNER_TEMP/notes.md"
+          if [ -f CHANGELOG.md ]; then
+            git cliff --unreleased --tag "$tag" --prepend CHANGELOG.md
+          else
+            git cliff --tag "$tag" -o CHANGELOG.md
+          fi
+
+      - name: Commit and tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md packages/dashboard/package.json packages/dashboard/src/version.ts
+          git commit -m "chore(release): ${{ steps.version.outputs.tag }}"
+          git tag -a "${{ steps.version.outputs.tag }}" -m "${{ steps.version.outputs.tag }}"
+          git push origin HEAD:${{ github.ref_name }} "${{ steps.version.outputs.tag }}"
+
+      - name: Authenticate to crates.io
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@v1
+        # Until trusted publishing is configured, CARGO_REGISTRY_TOKEN is used.
+        continue-on-error: true
+      - name: Publish the crate
+        run: cargo publish -p mcp-backbone --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+
+      - name: Publish the npm package
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter ./packages/dashboard build
+          cd packages/dashboard
+          npm publish --access public --provenance ${{ inputs.prerelease && '--tag next' || '' }}
+        env:
+          # Empty once trusted publishing is configured; npm then uses OIDC.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Create the GitHub release
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            --title "${{ steps.version.outputs.tag }}" \
+            --notes-file "${{ runner.temp }}/notes.md" \
+            ${{ inputs.prerelease && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "For services built on mcp-backbone: extend \"github>Nat1anWasTaken/mcp-backbone\". Updates the crate and the dashboard package together in one PR, and merges it once CI passes: patches always, minor versions from 1.0 on (before 1.0 they may break).",
+  "packageRules": [
+    {
+      "groupName": "mcp-backbone",
+      "matchPackageNames": [
+        "mcp-backbone",
+        "@nat1anwastaken/mcp-backbone-dashboard"
+      ],
+      "rangeStrategy": "bump",
+      "schedule": [
+        "at any time"
+      ],
+      "prPriority": 10
+    },
+    {
+      "matchPackageNames": [
+        "mcp-backbone",
+        "@nat1anwastaken/mcp-backbone-dashboard"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "automerge": true,
+      "platformAutomerge": true
+    },
+    {
+      "matchPackageNames": [
+        "mcp-backbone",
+        "@nat1anwastaken/mcp-backbone-dashboard"
+      ],
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "matchCurrentVersion": ">=1.0.0",
+      "automerge": true,
+      "platformAutomerge": true
+    }
+  ]
+}
