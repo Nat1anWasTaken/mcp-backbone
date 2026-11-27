@@ -9,7 +9,9 @@ use super::log;
 /// The result of a tool call.
 pub enum Output {
     /// Sent to the agent as pretty JSON, and as `structuredContent` when it
-    /// is an object.
+    /// is an object. `Output::Json(Value::Null)` reads as `null`, for a
+    /// result that is literally nothing (e.g. no message found); unlike
+    /// [`Output::json`], which turns `null` into [`Output::Done`].
     Json(Value),
     /// The operation returns nothing.
     Done,
@@ -22,7 +24,8 @@ pub enum Output {
 }
 
 impl Output {
-    /// `value` as JSON; `null` (e.g. from `()`) reads as "Done.".
+    /// `value` as JSON; `null` (e.g. from `()` or `None`) reads as "Done.".
+    /// Return `Output::Json(Value::Null)` for a literal `null`.
     pub fn json(value: impl Serialize) -> Self {
         match serde_json::to_value(value) {
             Ok(Value::Null) => Self::Done,
@@ -109,6 +112,12 @@ mod tests {
         assert_eq!(text(&result), "{\n  \"id\": 1\n}");
         assert_eq!(result.structured_content, Some(json!({ "id": 1 })));
         assert_eq!(logged, Some(json!({ "id": 1 })));
+
+        // A literal null stays one.
+        let (result, logged) = Output::Json(Value::Null).into_parts();
+        assert_eq!(text(&result), "null");
+        assert_eq!(result.structured_content, None);
+        assert_eq!(logged, Some(Value::Null));
 
         let (result, _) = vec![1, 2].into_output().into_parts();
         assert_eq!(result.structured_content, None);
