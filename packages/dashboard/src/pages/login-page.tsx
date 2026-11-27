@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import { isValidElement, type ComponentType, type ReactNode } from "react"
 
 import {
   Card,
@@ -8,7 +8,34 @@ import {
   CardHeader,
   CardTitle,
 } from "../components/ui/card"
-import { useDashboardConfig } from "../config"
+import { useDashboardConfig, type Slot } from "../config"
+import { cn } from "../lib/utils"
+
+const COMPONENT_TYPES = new Set([
+  Symbol.for("react.memo"),
+  Symbol.for("react.forward_ref"),
+  Symbol.for("react.lazy"),
+])
+
+function isComponent(slot: Slot): slot is ComponentType {
+  if (typeof slot === "function") return true
+  return (
+    typeof slot === "object" &&
+    slot !== null &&
+    !isValidElement(slot) &&
+    "$$typeof" in slot &&
+    COMPONENT_TYPES.has(slot.$$typeof as symbol)
+  )
+}
+
+/** Renders a slot: the node itself, or the component. */
+export function renderSlot(slot: Slot): ReactNode {
+  if (isComponent(slot)) {
+    const Component = slot
+    return <Component />
+  }
+  return slot
+}
 
 /** The login page: the logo and name, and the service's sign-in. */
 export function LoginPage() {
@@ -24,20 +51,23 @@ export function LoginPage() {
   )
 }
 
-/** A centered card with the service's logo and name, for sign-in steps. */
+/** A centered card with the service's logo and name, for sign-in steps.
+ * `className` goes on the card, e.g. `max-w-md` for a wider one. */
 export function LoginShell({
   description,
   footer,
+  className,
   children,
 }: {
-  description?: ReactNode
-  footer?: ReactNode
+  description?: Slot
+  footer?: Slot
+  className?: string
   children: ReactNode
 }) {
   const config = useDashboardConfig()
   return (
     <div className="p-6 flex min-h-svh items-center justify-center">
-      <Card className="max-w-sm w-full">
+      <Card className={cn("max-w-sm w-full", className)}>
         <CardHeader>
           <CardTitle className="gap-2 flex items-center">
             {config.logo && (
@@ -49,12 +79,16 @@ export function LoginShell({
             )}
             {config.name} MCP
           </CardTitle>
-          {description && <CardDescription>{description}</CardDescription>}
+          {description && (
+            <CardDescription>{renderSlot(description)}</CardDescription>
+          )}
         </CardHeader>
         <CardContent className="gap-4 flex flex-col">{children}</CardContent>
         {footer && (
           <CardFooter>
-            <p className="text-xs text-muted-foreground">{footer}</p>
+            <div className="text-xs text-muted-foreground">
+              {renderSlot(footer)}
+            </div>
           </CardFooter>
         )}
       </Card>

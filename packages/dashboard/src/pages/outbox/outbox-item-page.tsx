@@ -206,8 +206,9 @@ function WithAside({
   arguments: Arguments
   children: ReactNode
 }) {
-  const Aside = useDashboardConfig().toolCalls?.[call.tool]?.aside
-  if (!Aside) {
+  const renderer = useDashboardConfig().toolCalls?.[call.tool]
+  const Aside = renderer?.aside
+  if (!Aside || renderer.hasAside?.(call, args) === false) {
     return children
   }
   return (

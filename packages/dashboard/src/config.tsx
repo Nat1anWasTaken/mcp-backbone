@@ -4,16 +4,21 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react"
-import type { LucideIcon } from "lucide-react"
 import type { RouteObject } from "react-router"
 
 import type { AgentSession, Me, OAuthRequest, ToolCall, User } from "./lib/api"
+
+/** Something to render: a node, or a component (which may call hooks). */
+export type Slot = ReactNode | ComponentType
+
+/** An icon component, e.g. one of `lucide-react`'s (of any version). */
+export type IconComponent = ComponentType<{ className?: string }>
 
 /** A link in the sidebar. */
 export type NavItem = {
   to: string
   label: string
-  icon: LucideIcon
+  icon: IconComponent
   /** Only active on exactly `to`. */
   end?: boolean
   /** Rendered at the end of the item, e.g. a count. */
@@ -43,6 +48,9 @@ export type ToolCallRenderer = {
   fields?: Record<string, ComponentType<ArgumentFieldProps>>
   /** Shown beside the outbox editor on wide screens, e.g. a preview. */
   aside?: ComponentType<{ call: ToolCall; arguments: Record<string, unknown> }>
+  /** Whether this call has an aside (default: whenever `aside` is set);
+   * when false, the editor takes the whole width. */
+  hasAside?: (call: ToolCall, args: Record<string, unknown>) => boolean
 }
 
 /** One argument in the outbox editor. */
@@ -86,17 +94,19 @@ export type DashboardConfig = {
   serverName?: string
   /** The login page's content, under the logo and title. */
   login: ComponentType
-  /** Short line under the login title. */
-  loginDescription?: ReactNode
-  /** Small print under the sign-in. */
-  loginFooter?: ReactNode
+  /** Short line under the login title; a component may call hooks. */
+  loginDescription?: Slot
+  /** Small print under the sign-in; a component may call hooks. */
+  loginFooter?: Slot
   /** How the sidebar shows the user. */
   userDisplay?: (user: User) => {
     name: string
     secondary?: string | null
     avatarUrl?: string | null
   }
-  /** The link's health from `/api/me`; when not ok, a banner says so. */
+  /** The link's health from `/api/me`; when not ok, a banner says so. The
+   * default reads the framework's link status (`LinkStore`); a service
+   * whose `link_status` reports something else must pass its own. */
   linkHealth?: (me: Me<unknown>) => LinkHealth
   /** Extra sidebar links, after Overview, Sessions, Outbox and Activity. */
   nav?: NavItem[]

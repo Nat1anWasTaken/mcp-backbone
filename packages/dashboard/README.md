@@ -53,25 +53,31 @@ mountDashboard({
 
 ## Configuration
 
-| Option                                                |                                                                                                                                                         |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`, `logo`, `logoClassName`                       | The upstream product, e.g. "HackMD"; the dashboard calls itself "HackMD MCP".                                                                           |
-| `login`                                               | The login page's content. Post to the service's sign-in route and navigate to `nextPath(search)` (it may be a server route such as `/oauth/authorize`). |
-| `loginDescription`                                    | The line under the login title.                                                                                                                         |
-| `serverName`                                          | The name in `claude mcp add …` commands; default the server's slug.                                                                                     |
-| `userDisplay(user)`                                   | How the sidebar shows the user.                                                                                                                         |
-| `linkHealth(me)`                                      | Whether the linked account works; when not, a banner and the consent screen say so. The default reads the framework's link status.                      |
-| `nav`, `routes`, `publicRoutes`                       | Extra sidebar links and pages, inside or outside the signed-in layout.                                                                                  |
-| `overviewCards`                                       | Cards at the top of the overview, e.g. the linked account.                                                                                              |
-| `sessionCards`, `sessionBadges`                       | A session's extra settings, e.g. its scope editor, and badges.                                                                                          |
-| `consent.readOnly`, `consent.outbox`, `consent.intro` | Defaults and extra content of the consent screen.                                                                                                       |
-| `toolCalls[tool]`                                     | `arguments`, `result`, `aside`, and per-argument `fields` editors, for tools that read better than JSON.                                                |
-| `toolGroups`                                          | Display names of `ToolInfo.group`s.                                                                                                                     |
-| `copy`                                                | Words, e.g. `sessions: "Connected clients"`.                                                                                                            |
+| Option                                                |                                                                                                                                                                                                                          |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`, `logo`, `logoClassName`                       | The upstream product, e.g. "HackMD"; the dashboard calls itself "HackMD MCP".                                                                                                                                            |
+| `login`                                               | The login page's content. Post to the service's sign-in route and navigate to `nextPath(search)` (it may be a server route such as `/oauth/authorize`).                                                                  |
+| `loginDescription`, `loginFooter`                     | The line under the login title and the small print under the sign-in: a node, or a component (which may call hooks).                                                                                                     |
+| `serverName`                                          | The name in `claude mcp add …` commands; default the server's slug.                                                                                                                                                      |
+| `userDisplay(user)`                                   | How the sidebar shows the user.                                                                                                                                                                                          |
+| `linkHealth(me)`                                      | Whether the linked account works; when not, a banner and the consent screen say so. The default reads the framework's link status (`LinkStore`); a service whose `link_status` reports something else must pass its own. |
+| `nav`, `routes`, `publicRoutes`                       | Extra sidebar links and pages, inside or outside the signed-in layout. A link's `icon` is any `ComponentType<{ className?: string }>`, e.g. a `lucide-react` icon of the app's own version.                              |
+| `overviewCards`                                       | Cards at the top of the overview, e.g. the linked account.                                                                                                                                                               |
+| `sessionCards`, `sessionBadges`                       | A session's extra settings, e.g. its scope editor, and badges.                                                                                                                                                           |
+| `consent.readOnly`, `consent.outbox`, `consent.intro` | Defaults and extra content of the consent screen.                                                                                                                                                                        |
+| `toolCalls[tool]`                                     | `arguments`, `result`, `aside` (with `hasAside(call, args)` to leave it out for some calls), and per-argument `fields` editors, for tools that read better than JSON.                                                    |
+| `toolGroups`                                          | Display names of `ToolInfo.group`s.                                                                                                                                                                                      |
+| `copy`                                                | Words, e.g. `sessions: "Connected clients"`.                                                                                                                                                                             |
+
+The outbox editor picks a field for each argument from the tool's input
+schema, following local `$ref`s (schemars puts enums in `$defs`), so enum
+arguments get a select.
 
 Pages and hooks for the service's own UI are exported too (`useMe`,
 `useSessions`, `useUpdateSession`, `LoginShell`, `PageHeader`, `ErrorAlert`,
 …), and the UI components under `@nat1an/mcp-backbone-dashboard/ui/*`.
+`LoginShell` takes `description` and `footer` like the config's, and a
+`className` for its card, e.g. `max-w-md` for a wider sign-in step.
 
 ## License
 

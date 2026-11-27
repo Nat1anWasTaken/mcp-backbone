@@ -6,10 +6,12 @@ export {
   type ArgumentFieldProps,
   type Copy,
   type DashboardConfig,
+  type IconComponent,
   type LinkHealth,
   type NavItem,
   type ResolvedConfig,
   type SessionCardProps,
+  type Slot,
   type ToolCallRenderer,
 } from "./config"
 export { VERSION } from "./version"
@@ -48,7 +50,7 @@ export { useDebouncedValue } from "./hooks/use-debounced-value"
 export { useRequiredParam } from "./hooks/use-required-param"
 
 // Building blocks for the service's pages.
-export { LoginShell, nextPath } from "./pages/login-page"
+export { LoginShell, nextPath, renderSlot } from "./pages/login-page"
 export { CountCard, McpUrlCard } from "./pages/overview/overview-page"
 export { JsonField } from "./pages/outbox/arguments-editor"
 export { CopyField } from "./components/copy-field"
