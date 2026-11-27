@@ -6,6 +6,10 @@
 //! them after renewing with [`LinkStore::replace`]. The tool pipeline calls
 //! [`LinkStore::mark_ok`] and [`LinkStore::mark_invalid`] with the outcome of
 //! every call made with a [`Linked`](crate::Linked) that carries a token hash.
+//!
+//! Renewals of one user's credential must not run at once (a rotating
+//! refresh token works only once): hold [`LinkStore::lock`] while renewing,
+//! and reload the link under it.
 
 use std::collections::HashMap;
 
@@ -15,6 +19,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, types::Json};
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{crypto::sealed, state::Core};
@@ -48,7 +53,8 @@ pub struct NewLink<'a> {
     /// Identifies the credential the account acts with; see [`token_hash`].
     pub token_hash: String,
     pub expires_at: Option<DateTime<Utc>>,
-    /// Merged over the stored metadata.
+    /// Replaces the stored metadata with [`LinkStore::put`]; merged over it
+    /// with [`LinkStore::replace`].
     pub metadata: Value,
 }
 
@@ -123,9 +129,20 @@ impl<'a> LinkStore<'a> {
         )
     }
 
-    /// Stores a fresh credential for `user_id`, replacing the link and every
-    /// secret it had: the link is `ok` and has just worked.
+    /// Stores a fresh credential for `user_id`, replacing the link, its
+    /// metadata and every secret it had: the link is `ok` and has just
+    /// worked.
     pub async fn put(&self, user_id: Uuid, link: &NewLink<'_>) -> anyhow::Result<()> {
+        self.store(user_id, link, false).await
+    }
+
+    /// Like [`Self::put`], but secrets the new link does not name stay, e.g.
+    /// an optional secret the user does not supply again when re-linking.
+    pub async fn put_keeping(&self, user_id: Uuid, link: &NewLink<'_>) -> anyhow::Result<()> {
+        self.store(user_id, link, true).await
+    }
+
+    async fn store(&self, user_id: Uuid, link: &NewLink<'_>, keep: bool) -> anyhow::Result<()> {
         let mut tx = self.core.db.begin().await?;
         sqlx::query(
             "INSERT INTO links (user_id, status, token_hash, expires_at, last_ok_at, metadata)
@@ -133,7 +150,7 @@ impl<'a> LinkStore<'a> {
              ON CONFLICT (user_id) DO UPDATE SET
                  status = 'ok', token_hash = EXCLUDED.token_hash,
                  expires_at = EXCLUDED.expires_at, last_ok_at = now(), last_error = NULL,
-                 metadata = links.metadata || EXCLUDED.metadata, updated_at = now()",
+                 metadata = EXCLUDED.metadata, updated_at = now()",
         )
         .bind(user_id)
         .bind(&link.token_hash)
@@ -141,17 +158,22 @@ impl<'a> LinkStore<'a> {
         .bind(Json(&link.metadata))
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM link_secrets WHERE user_id = $1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
-        for (name, secret) in link.secrets {
-            sqlx::query("INSERT INTO link_secrets (user_id, name, sealed) VALUES ($1, $2, $3)")
+        if !keep {
+            sqlx::query("DELETE FROM link_secrets WHERE user_id = $1")
                 .bind(user_id)
-                .bind(name)
-                .bind(self.seal(user_id, secret)?)
                 .execute(&mut *tx)
                 .await?;
+        }
+        for (name, secret) in link.secrets {
+            sqlx::query(
+                "INSERT INTO link_secrets (user_id, name, sealed) VALUES ($1, $2, $3)
+                 ON CONFLICT (user_id, name) DO UPDATE SET sealed = EXCLUDED.sealed",
+            )
+            .bind(user_id)
+            .bind(name)
+            .bind(self.seal(user_id, secret)?)
+            .execute(&mut *tx)
+            .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -199,14 +221,20 @@ impl<'a> LinkStore<'a> {
         Ok(true)
     }
 
+    /// The link and its secrets, read from one snapshot, so a concurrent
+    /// [`Self::replace`] can't pair new secrets with the old hash.
     pub async fn load(&self, user_id: Uuid) -> sqlx::Result<Option<LinkRecord>> {
+        let mut tx = self.core.db.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
         let record: Option<LinkRecord> = sqlx::query_as(
             "SELECT user_id, status, token_hash, expires_at, last_ok_at, last_error, metadata,
                     created_at, updated_at
              FROM links WHERE user_id = $1",
         )
         .bind(user_id)
-        .fetch_optional(&self.core.db)
+        .fetch_optional(&mut *tx)
         .await?;
         let Some(mut record) = record else {
             return Ok(None);
@@ -214,10 +242,21 @@ impl<'a> LinkStore<'a> {
         let secrets: Vec<(String, Vec<u8>)> =
             sqlx::query_as("SELECT name, sealed FROM link_secrets WHERE user_id = $1")
                 .bind(user_id)
-                .fetch_all(&self.core.db)
+                .fetch_all(&mut *tx)
                 .await?;
+        tx.commit().await?;
         record.secrets = secrets.into_iter().collect();
         Ok(Some(record))
+    }
+
+    /// Holds `user_id`'s lock (see [`Core::user_lock`]) until the guard is
+    /// dropped, for work on the link that must not run twice at once, such
+    /// as renewing a credential: take it, [`load`](Self::load) the link,
+    /// and if it no longer holds the stale credential another call renewed
+    /// it already. The lock is per process, so it assumes one server
+    /// instance per database.
+    pub async fn lock(&self, user_id: Uuid) -> OwnedMutexGuard<()> {
+        self.core.user_lock(user_id).lock_owned().await
     }
 
     pub async fn status(&self, user_id: Uuid) -> sqlx::Result<Option<LinkStatus>> {
@@ -253,12 +292,17 @@ impl<'a> LinkStore<'a> {
     }
 
     /// Records that the credential `token_hash` just worked (at most one
-    /// write a minute).
+    /// write a minute). A link flagged `needs_relink` while it holds that
+    /// credential is `ok` again, its error cleared.
     pub async fn mark_ok(&self, user_id: Uuid, token_hash: &str) -> sqlx::Result<()> {
         sqlx::query(
-            "UPDATE links SET last_ok_at = now()
-             WHERE user_id = $1 AND token_hash = $2 AND status = 'ok'
-               AND (last_ok_at IS NULL OR last_ok_at < now() - make_interval(secs => $3))",
+            "UPDATE links SET last_ok_at = now(), status = 'ok',
+                 last_error = CASE WHEN status = 'needs_relink' THEN NULL ELSE last_error END,
+                 updated_at = CASE WHEN status = 'needs_relink' THEN now() ELSE updated_at END
+             WHERE user_id = $1 AND token_hash = $2
+               AND (status = 'needs_relink'
+                    OR (status = 'ok' AND (last_ok_at IS NULL
+                                           OR last_ok_at < now() - make_interval(secs => $3))))",
         )
         .bind(user_id)
         .bind(token_hash)
@@ -287,5 +331,162 @@ impl<'a> LinkStore<'a> {
             .execute(&self.core.db)
             .await?;
         Ok(result.rows_affected() == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+    use sqlx::PgPool;
+
+    use super::*;
+    use crate::testing;
+
+    fn link<'a>(secrets: &'a [(&'a str, &'a str)], metadata: Value) -> NewLink<'a> {
+        NewLink {
+            secrets,
+            token_hash: token_hash(secrets[0].1),
+            expires_at: None,
+            metadata,
+        }
+    }
+
+    async fn user(core: &Core) -> Uuid {
+        testing::sign_in(core, 1).await.0
+    }
+
+    #[sqlx::test(migrator = "crate::migrate::CORE")]
+    async fn put_replaces_the_link_and_put_keeping_keeps_other_secrets(db: PgPool) {
+        let state = testing::state(db);
+        let store = LinkStore::new(&state);
+        let user_id = user(&state).await;
+        let first = [("access_token", "a1"), ("cookie", "c1")];
+        store
+            .put(
+                user_id,
+                &link(&first, json!({ "name": "old", "stale": true })),
+            )
+            .await
+            .unwrap();
+
+        // A re-link replaces the metadata: stale keys don't survive.
+        store
+            .put(
+                user_id,
+                &link(&[("access_token", "a2")], json!({ "name": "new" })),
+            )
+            .await
+            .unwrap();
+        let record = store.load(user_id).await.unwrap().unwrap();
+        assert_eq!(record.metadata.0, json!({ "name": "new" }));
+        assert_eq!(record.secret(&state, "access_token").unwrap(), "a2");
+        assert!(!record.has_secret("cookie"));
+
+        // Unless asked, other secrets go; with put_keeping they stay.
+        store.put(user_id, &link(&first, json!({}))).await.unwrap();
+        store
+            .put_keeping(user_id, &link(&[("access_token", "a3")], json!({ "n": 3 })))
+            .await
+            .unwrap();
+        let record = store.load(user_id).await.unwrap().unwrap();
+        assert_eq!(record.token_hash, token_hash("a3"));
+        assert_eq!(record.secret(&state, "access_token").unwrap(), "a3");
+        assert_eq!(record.secret(&state, "cookie").unwrap(), "c1");
+        assert_eq!(record.metadata.0, json!({ "n": 3 }));
+
+        // A renewal still merges its metadata.
+        let renewed = link(&[("access_token", "a4")], json!({ "renewed": true }));
+        assert!(
+            store
+                .replace(user_id, &token_hash("a3"), &renewed)
+                .await
+                .unwrap()
+        );
+        let record = store.load(user_id).await.unwrap().unwrap();
+        assert_eq!(record.metadata.0, json!({ "n": 3, "renewed": true }));
+        assert_eq!(record.secret(&state, "cookie").unwrap(), "c1");
+    }
+
+    #[sqlx::test(migrator = "crate::migrate::CORE")]
+    async fn a_flagged_credential_that_works_again_is_ok(db: PgPool) {
+        let state = testing::state(db);
+        let store = LinkStore::new(&state);
+        let user_id = user(&state).await;
+        store
+            .put(user_id, &link(&[("access_token", "a1")], json!({})))
+            .await
+            .unwrap();
+        let hash = token_hash("a1");
+        assert!(
+            store
+                .mark_invalid(user_id, &hash, "rejected")
+                .await
+                .unwrap()
+        );
+
+        // Another credential working says nothing about this one.
+        store.mark_ok(user_id, &token_hash("other")).await.unwrap();
+        let status = store.status(user_id).await.unwrap().unwrap();
+        assert_eq!(status.status, LinkState::NeedsRelink);
+
+        store.mark_ok(user_id, &hash).await.unwrap();
+        let status = store.status(user_id).await.unwrap().unwrap();
+        assert_eq!(status.status, LinkState::Ok);
+        assert_eq!(status.last_error, None);
+
+        // A renewal under way is left to finish.
+        store
+            .set_status(user_id, &hash, LinkState::Renewing, None)
+            .await
+            .unwrap();
+        store.mark_ok(user_id, &hash).await.unwrap();
+        let status = store.status(user_id).await.unwrap().unwrap();
+        assert_eq!(status.status, LinkState::Renewing);
+    }
+
+    #[sqlx::test(migrator = "crate::migrate::CORE")]
+    async fn loads_never_pair_secrets_with_another_hash(db: PgPool) {
+        let state = testing::state(db);
+        let user_id = user(&state).await;
+        LinkStore::new(&state)
+            .put(user_id, &link(&[("access_token", "t0")], json!({})))
+            .await
+            .unwrap();
+        let renewer = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let store = LinkStore::new(&state);
+                for n in 1..=200 {
+                    let token = format!("t{n}");
+                    let secrets = [("access_token", token.as_str())];
+                    let renewed = link(&secrets, json!({}));
+                    let old = token_hash(&format!("t{}", n - 1));
+                    assert!(store.replace(user_id, &old, &renewed).await.unwrap());
+                }
+            })
+        };
+        let store = LinkStore::new(&state);
+        while !renewer.is_finished() {
+            let record = store.load(user_id).await.unwrap().unwrap();
+            let token = record.secret(&state, "access_token").unwrap();
+            assert_eq!(record.token_hash, token_hash(&token));
+        }
+        renewer.await.unwrap();
+    }
+
+    #[sqlx::test(migrator = "crate::migrate::CORE")]
+    async fn the_user_lock_serializes_work_on_a_link(db: PgPool) {
+        let state = testing::state(db);
+        let store = LinkStore::new(&state);
+        let user_id = Uuid::new_v4();
+        let held = store.lock(user_id).await;
+        let waiting = tokio::time::timeout(Duration::from_millis(50), store.lock(user_id)).await;
+        assert!(waiting.is_err(), "a second lock waits");
+        // Other users are not held up.
+        drop(store.lock(Uuid::new_v4()).await);
+        drop(held);
+        drop(store.lock(user_id).await);
     }
 }
