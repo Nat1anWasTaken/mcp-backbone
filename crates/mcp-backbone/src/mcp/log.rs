@@ -1,7 +1,8 @@
 //! The `tool_calls` table: every MCP tool call, as the dashboard shows it.
 //!
-//! Arguments and results are stored bounded: long strings are cut and
-//! oversized JSON is replaced by a marked preview.
+//! Arguments and results are stored bounded: long strings are cut, file
+//! content (long base64, or any very long string) is replaced by its length,
+//! and oversized JSON is replaced by a marked preview.
 
 use std::time::Duration;
 
@@ -14,6 +15,10 @@ use uuid::Uuid;
 use crate::oauth::AgentPrincipal;
 
 const MAX_STRING_CHARS: usize = 2000;
+/// Longer strings of parsed arguments are logged by length only, as are
+/// long ones that look like base64: they are file content, not text a
+/// person reads.
+const MAX_TEXT_CHARS: usize = 8 * 1024;
 /// Strings of arguments that did not parse may be anything, such as file
 /// content; longer ones are logged by length only.
 const MAX_RAW_STRING_CHARS: usize = 256;
@@ -340,14 +345,27 @@ fn redact(value: &Value, string: impl Fn(&str) -> String + Copy) -> Value {
 }
 
 fn truncate(text: &str) -> String {
-    match text.char_indices().nth(MAX_STRING_CHARS) {
-        Some((end, _)) => format!(
-            "{}… [{} characters in total]",
-            &text[..end],
-            text.chars().count()
-        ),
-        None => text.to_owned(),
+    let Some((end, _)) = text.char_indices().nth(MAX_STRING_CHARS) else {
+        return text.to_owned();
+    };
+    let chars = text.chars().count();
+    if chars > MAX_TEXT_CHARS || looks_like_base64(text) {
+        return format!("[{chars} characters]");
     }
+    format!("{}… [{chars} characters in total]", &text[..end])
+}
+
+/// Whether `text` is base64 (standard or URL-safe, maybe wrapped in lines),
+/// or a `data:` URL of it.
+fn looks_like_base64(text: &str) -> bool {
+    let data = text
+        .strip_prefix("data:")
+        .and_then(|url| url.split_once(','))
+        .map_or(text, |(_, data)| data);
+    data.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_' | b'\r' | b'\n')
+    })
 }
 
 /// `value`, or a marked preview of `rendered` (any serialization of it) if
@@ -388,6 +406,39 @@ mod tests {
         let text = redacted["text"].as_str().unwrap();
         assert!(text.starts_with(&"é".repeat(MAX_STRING_CHARS)));
         assert!(text.ends_with("… [2005 characters in total]"));
+    }
+
+    #[test]
+    fn logs_file_content_by_length() {
+        let base64 = "QUJD".repeat(MAX_STRING_CHARS);
+        let wrapped = "QUJD\n".repeat(MAX_STRING_CHARS);
+        let data_url = format!("data:image/png;base64,{base64}");
+        let huge_text = "word ".repeat(MAX_TEXT_CHARS);
+        let arguments = json!({
+            "file": base64,
+            "wrapped": wrapped,
+            "image": data_url,
+            "text": huge_text,
+            "short_base64": "QUJD",
+        });
+        let logged = NewCall::new(principal(), "send_file", &arguments).arguments;
+        assert_eq!(
+            logged,
+            json!({
+                "file": format!("[{} characters]", 4 * MAX_STRING_CHARS),
+                "wrapped": format!("[{} characters]", 5 * MAX_STRING_CHARS),
+                "image": format!("[{} characters]", data_url.len()),
+                "text": format!("[{} characters]", 5 * MAX_TEXT_CHARS),
+                "short_base64": "QUJD",
+            })
+        );
+
+        // Long prose under the limit is still cut, not hidden.
+        let prose = "a b ".repeat(MAX_STRING_CHARS);
+        let logged = logged_arguments(&json!({ "text": prose }));
+        let text = logged["text"].as_str().unwrap();
+        assert!(text.starts_with("a b a b"));
+        assert!(text.ends_with(&format!("… [{} characters in total]", prose.len())));
     }
 
     #[test]
