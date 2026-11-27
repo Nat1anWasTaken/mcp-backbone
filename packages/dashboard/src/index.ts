@@ -58,3 +58,6 @@ export { PageHeader } from "./components/page-header"
 export { RelativeTime } from "./components/relative-time"
 export { ToolCallStatusBadge } from "./components/tool-call-status-badge"
 export { defaultUserDisplay } from "./components/nav-user"
+
+// The toaster the dashboard renders, for the service's own pages.
+export { toast } from "sonner"
