@@ -16,6 +16,8 @@ include = ["src/**/*", "migrations/**/*", "README.md", "LICENSE"]
 default = ["push"]
 # Web Push notifications to the dashboard PWA, used by the outbox.
 push = ["dep:web-push-native"]
+# "Sign in with GitHub" (`mcp_backbone::auth::github`).
+github-login = []
 # Test helpers for downstream services (`mcp_backbone::testing`).
 testing = []
 

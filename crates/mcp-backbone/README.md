@@ -144,6 +144,8 @@ one, so a test can prove they match.
 ## Features
 
 - `push` (default): Web Push notifications about calls waiting in the outbox.
+- `github-login`: "Sign in with GitHub" (`auth::github`), for services whose
+  dashboard identity is not the upstream account.
 - `testing`: [`testing`] helpers for a service's own tests.
 
 ## Testing

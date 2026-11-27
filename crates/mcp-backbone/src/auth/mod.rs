@@ -5,6 +5,8 @@
 //! and then calls [`sign_in`] with the resulting [`Profile`].
 
 pub mod attempts;
+#[cfg(feature = "github-login")]
+pub mod github;
 mod session;
 
 use axum::{
