@@ -531,8 +531,8 @@ impl<S: Service> Registry<S> {
         self.all().filter(|tool| !tool.is_builtin())
     }
 
-    /// Parses `args` for the service tool `name`.
-    pub(crate) fn parse(
+    /// Parses `args` for `tool`; `None` for the built-in tools.
+    pub fn parse(
         &self,
         tool: &Tool<S>,
         args: &Value,
