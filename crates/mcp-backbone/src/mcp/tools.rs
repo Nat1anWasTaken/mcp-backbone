@@ -98,11 +98,11 @@ pub(crate) enum Action<S: Service> {
 /// Every type has `()` as its target, which suits services without scopes.
 /// Services with a scope implement it for their request types.
 pub trait Targets<T> {
-    fn target(&self) -> T;
+    fn targets(&self) -> T;
 }
 
 impl<R> Targets<()> for R {
-    fn target(&self) {}
+    fn targets(&self) {}
 }
 
 /// A tool request with valid arguments, ready to run once it is permitted.
@@ -202,7 +202,7 @@ where
     T: IntoOutput,
 {
     fn target(&self) -> S::Target {
-        self.request.target()
+        self.request.targets()
     }
 
     fn log_arguments(&self) -> Value {

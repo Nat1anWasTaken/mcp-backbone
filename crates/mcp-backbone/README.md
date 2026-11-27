@@ -108,7 +108,7 @@ dashboard cookie. Store the credential with [`links::LinkStore::put`].
 A service whose sessions can be limited (to some workspaces, some chats)
 sets `Scope` to a type implementing [`Scope`], stored as JSON per session and
 edited by the dashboard, and `Target` to what a request acts on. Request
-types implement [`Targets`]; [`Service::check_target`] decides, and may look
+types implement [`Targets`] (method `targets`); [`Service::check_target`] decides, and may look
 things up upstream first. Tools that list things can get the scope with
 [`ToolSpec::run_scoped`](mcp::ToolSpec::run_scoped) to filter what they return.
 

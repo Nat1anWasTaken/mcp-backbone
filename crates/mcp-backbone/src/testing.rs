@@ -392,27 +392,27 @@ pub(crate) mod notes {
     pub struct ListNotes {}
 
     impl Targets<Target> for GetNote {
-        fn target(&self) -> Target {
+        fn targets(&self) -> Target {
             Target::Note(self.id)
         }
     }
     impl Targets<Target> for DeleteNote {
-        fn target(&self) -> Target {
+        fn targets(&self) -> Target {
             Target::Note(self.id)
         }
     }
     impl Targets<Target> for CreateNote {
-        fn target(&self) -> Target {
+        fn targets(&self) -> Target {
             Target::Folder(self.folder.clone())
         }
     }
     impl Targets<Target> for ListNotes {
-        fn target(&self) -> Target {
+        fn targets(&self) -> Target {
             Target::None
         }
     }
     impl Targets<Target> for NoArgs {
-        fn target(&self) -> Target {
+        fn targets(&self) -> Target {
             Target::None
         }
     }
