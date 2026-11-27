@@ -232,4 +232,10 @@ pub trait Service: Sized + Send + Sync + 'static {
     fn background(&self, state: &AppState<Self>) {
         let _ = state;
     }
+
+    /// Runs after the server stopped accepting requests, e.g. to close
+    /// upstream connections cleanly.
+    fn shutdown(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }

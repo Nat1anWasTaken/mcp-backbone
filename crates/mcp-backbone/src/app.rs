@@ -128,12 +128,14 @@ impl<S: Service> App<S> {
         let state = self.connect(config).await?;
         start_background(&state);
         let config = state.config.clone();
+        let service = state.service.clone();
         let app = router(state);
         let listener = TcpListener::bind(config.bind_addr).await?;
         tracing::info!(addr = %config.bind_addr, url = %config.public_url, "listening");
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal())
             .await?;
+        service.shutdown().await;
         Ok(())
     }
 }
