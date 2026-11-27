@@ -6,7 +6,7 @@
 //! [`take`] (by ID) consumes it, once, only for that browser and only before
 //! it expires. The attempt's payload is sealed.
 
-use chrono::{TimeDelta, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::FromRow;
 use uuid::Uuid;
 
@@ -20,6 +20,9 @@ pub struct Started {
     pub id: Uuid,
     /// Set as an HttpOnly cookie; the attempt can only be taken with it.
     pub preauth: String,
+    /// When the attempt can no longer be taken, e.g. for the cookie's
+    /// `Expires`.
+    pub expires_at: DateTime<Utc>,
 }
 
 /// A consumed attempt.
@@ -48,6 +51,7 @@ pub async fn start(
 ) -> anyhow::Result<Started> {
     let id = Uuid::new_v4();
     let preauth = random_token();
+    let expires_at = Utc::now() + ttl;
     let payload = payload
         .map(|payload| sealed::seal(&core.config.encryption_key, id.as_bytes(), payload))
         .transpose()?;
@@ -60,10 +64,14 @@ pub async fn start(
     .bind(state.map(hash_token))
     .bind(payload)
     .bind(next)
-    .bind(Utc::now() + ttl)
+    .bind(expires_at)
     .execute(&core.db)
     .await?;
-    Ok(Started { id, preauth })
+    Ok(Started {
+        id,
+        preauth,
+        expires_at,
+    })
 }
 
 /// Consumes the live attempt the OAuth `state` names, if this browser (its
@@ -142,9 +150,19 @@ mod tests {
     async fn attempts_are_single_use_and_bound_to_the_browser(db: PgPool) {
         let state = testing::state(db);
         let ttl = TimeDelta::minutes(5);
+        let before = Utc::now();
         let started = start(&state, Some("st"), Some(b"verifier"), Some("/x"), ttl)
             .await
             .unwrap();
+        assert!(started.expires_at >= before + ttl && started.expires_at <= Utc::now() + ttl);
+        let stored: DateTime<Utc> =
+            sqlx::query_scalar("SELECT expires_at FROM link_attempts WHERE id = $1")
+                .bind(started.id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        // Postgres keeps microseconds.
+        assert!((stored - started.expires_at).abs() < TimeDelta::milliseconds(1));
         assert!(
             take_by_state(&state, "st", "other")
                 .await
