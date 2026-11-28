@@ -211,7 +211,8 @@ mod tests {
     /// [`CORE`] plus a later migration with `sql`.
     fn core_plus(sql: &'static str) -> Migrator {
         let mut core = CORE.migrations.to_vec();
-        let later = migrator(CORE_TABLE, &[(CORE_BASELINE + 1, sql)]);
+        let last = core.iter().map(|migration| migration.version).max();
+        let later = migrator(CORE_TABLE, &[(last.unwrap_or(CORE_BASELINE) + 1, sql)]);
         core.extend(later.migrations.iter().cloned());
         Migrator {
             migrations: Cow::Owned(core),

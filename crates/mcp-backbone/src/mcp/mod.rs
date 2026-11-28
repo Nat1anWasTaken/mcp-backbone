@@ -26,10 +26,12 @@ use tower_http::cors::{Any, CorsLayer};
 pub use log::{Filter as ToolCallFilter, Status as ToolCallStatus, ToolCall};
 pub use output::{IntoOutput, Output, failure, render, success};
 pub use pipeline::{REVOKED, Stop};
-pub use policy::Denial;
+pub use policy::{Decision, Denial, Source, default_decision, session_action};
+pub use rmcp::model::Tool as Definition;
 pub use server::OUTBOX_INSTRUCTIONS;
 pub use tools::{
-    Call, Edit, Effect, Kind, NoArgs, Registry, Store, Summary, Targets, Tool, ToolSpec, merge,
+    Call, Edit, Effect, Kind, NoArgs, RawRequest, RawToolSpec, Registry, RegistryError, Store,
+    Summary, Targets, Text, Tool, ToolSpec, ToolsDiff, merge,
 };
 
 use crate::{oauth, service::Service, state::AppState};

@@ -18,8 +18,11 @@
 
 use std::{
     collections::HashSet,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+use axum::http::StatusCode;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject};
@@ -38,7 +41,7 @@ use crate::{
     crypto::sealed,
     error::{AppError, AppResult},
     oauth::AgentPrincipal,
-    service::{Linked, Service},
+    service::{CallContext, Linked, Service},
     sessions::{self, Permissions},
     state::AppState,
 };
@@ -83,35 +86,63 @@ pub async fn sweep(db: &PgPool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// Stores `call`, logged as `id`, until it is decided or its outbox window
-/// closes.
+/// Stores `call` of `tool`, logged as `id`, until it is decided or its
+/// outbox window closes, with the tool as the dashboard describes it.
 async fn store<S: Service>(
     state: &AppState<S>,
     db: impl sqlx::PgExecutor<'_>,
     id: Uuid,
+    tool: &Tool<S>,
     call: &dyn Call<S>,
 ) -> sqlx::Result<()> {
     let arguments = serde_json::to_vec(&call.stored_arguments())
         .map_err(|err| sqlx::Error::Encode(err.into()))?;
     let request = sealed::seal(&state.config.encryption_key, id.as_bytes(), &arguments)
         .map_err(|err| sqlx::Error::Encode(err.into()))?;
-    sqlx::query("INSERT INTO outbox_requests (tool_call_id, request) VALUES ($1, $2)")
+    let snapshot = serde_json::to_value(tool).map_err(|err| sqlx::Error::Encode(err.into()))?;
+    sqlx::query("INSERT INTO outbox_requests (tool_call_id, request, tool) VALUES ($1, $2, $3)")
         .bind(id)
         .bind(request)
+        .bind(snapshot)
         .execute(db)
         .await?;
     Ok(())
 }
 
-/// The stored request of the user's call `id`, parsed again, or why it
-/// cannot be had.
+/// A stored request, parsed again with the tool as it is now.
+pub(crate) struct Restored<S: Service> {
+    pub call: Box<dyn Call<S>>,
+    pub tool: Arc<Tool<S>>,
+    /// Whether the tool's definition changed since the call was queued.
+    pub changed: bool,
+}
+
+/// Why a stored request cannot run.
+#[derive(Debug)]
+pub(crate) enum Unrestorable {
+    /// Its tool is no longer served.
+    Removed(String),
+    /// It is no longer stored, cannot be read, or no longer parses.
+    Unreadable(String),
+}
+
+impl Unrestorable {
+    fn message(self) -> String {
+        match self {
+            Self::Removed(message) | Self::Unreadable(message) => message,
+        }
+    }
+}
+
+/// The stored request of the user's call `id`, parsed again with its tool
+/// as it is now, or why it cannot be had.
 async fn restore<S: Service>(
     state: &AppState<S>,
     user_id: Uuid,
     id: Uuid,
-) -> sqlx::Result<Result<Box<dyn Call<S>>, String>> {
-    let stored: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT t.tool, o.request FROM outbox_requests o
+) -> sqlx::Result<Result<Restored<S>, Unrestorable>> {
+    let stored: Option<(String, Option<String>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT t.tool, t.tool_hash, o.request FROM outbox_requests o
          JOIN tool_calls t ON t.id = o.tool_call_id
          WHERE o.tool_call_id = $1 AND t.user_id = $2",
     )
@@ -119,11 +150,20 @@ async fn restore<S: Service>(
     .bind(user_id)
     .fetch_optional(&state.db)
     .await?;
-    let Some((tool, Some(request))) = stored else {
-        return Ok(Err("the request is no longer stored".into()));
+    let Some((name, hash, Some(request))) = stored else {
+        return Ok(Err(Unrestorable::Unreadable(
+            "the request is no longer stored".into(),
+        )));
     };
-    let Some(found) = state.registry.find(&tool).filter(|tool| !tool.is_builtin()) else {
-        return Ok(Err(format!("{tool} no longer exists")));
+    let Some(tool) = state
+        .tools()
+        .get(&name)
+        .filter(|tool| !tool.is_builtin())
+        .cloned()
+    else {
+        return Ok(Err(Unrestorable::Removed(format!(
+            "{name} no longer exists"
+        ))));
     };
     let arguments = sealed::open(&state.config.encryption_key, id.as_bytes(), &request)
         .and_then(|json| Ok(serde_json::from_slice::<Value>(&json)?));
@@ -131,14 +171,22 @@ async fn restore<S: Service>(
         Ok(arguments) => arguments,
         Err(err) => {
             tracing::error!(%id, error = ?err, "reading a stored request");
-            return Ok(Err("the stored request could not be read".into()));
+            return Ok(Err(Unrestorable::Unreadable(
+                "the stored request could not be read".into(),
+            )));
         }
     };
-    let parsed = state
-        .registry
-        .parse(found, &arguments)
-        .expect("a service tool");
-    Ok(parsed.map_err(|err| format!("the stored request no longer parses: {err}")))
+    let changed = hash.is_some_and(|hash| hash != tool.hash);
+    Ok(match tool.parse(&arguments).expect("a service tool") {
+        Ok(call) => Ok(Restored {
+            call,
+            tool,
+            changed,
+        }),
+        Err(err) => Err(Unrestorable::Unreadable(format!(
+            "the stored request no longer parses: {err}"
+        ))),
+    })
 }
 
 /// The full arguments of a call still in the outbox, which the log may have
@@ -151,7 +199,19 @@ pub async fn arguments<S: Service>(
     Ok(restore(state, user_id, id)
         .await?
         .ok()
-        .map(|call| call.log_arguments()))
+        .map(|restored| restored.call.log_arguments()))
+}
+
+/// The tool of a call still in the outbox as the dashboard described it
+/// when the call was queued.
+pub async fn snapshot(db: &PgPool, id: Uuid) -> sqlx::Result<Option<Value>> {
+    Ok(sqlx::query_scalar::<_, Option<Value>>(
+        "SELECT tool FROM outbox_requests WHERE tool_call_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .flatten())
 }
 
 /// Keeps the full outcome of an approved call for `check_outbox` until the
@@ -191,7 +251,7 @@ pub async fn request<S: Service>(
     let expires_at = Utc::now() + ttl;
     let mut tx = state.db.begin().await?;
     log::start_queued(&mut *tx, id, entry, expires_at).await?;
-    store(state, &mut *tx, id, call.as_ref()).await?;
+    store(state, &mut *tx, id, tool, call.as_ref()).await?;
     tx.commit().await?;
     // Detached and best-effort: notifying must not hold up or fail the call.
     #[cfg(feature = "push")]
@@ -199,7 +259,7 @@ pub async fn request<S: Service>(
         tokio::spawn(notify(
             state.clone(),
             principal,
-            tool.title,
+            tool.title.to_string(),
             id,
             call.summary(),
             expires_at,
@@ -215,7 +275,7 @@ pub async fn request<S: Service>(
 async fn notify<S: Service>(
     state: AppState<S>,
     principal: AgentPrincipal,
-    title: &'static str,
+    title: String,
     id: Uuid,
     summary: Option<String>,
     expires_at: DateTime<Utc>,
@@ -418,24 +478,61 @@ fn queued(
 /// Runs a call the user approved in the dashboard, with `patch` merged over
 /// its arguments if they edited it, provided the session still permits it;
 /// otherwise the call ends with the reason and this fails with it.
+///
+/// A call whose tool changed since it was queued (see [`Tool::hash`]) is
+/// only approved when `acknowledge_changes` is set, after the user reviewed
+/// it against the tool as it is now: otherwise this fails with
+/// `409 tool_changed` and the call stays in the outbox. One whose tool is no
+/// longer served fails with `409 tool_removed`; it can only be discarded.
 pub async fn approve<S: Service>(
     state: &AppState<S>,
     user_id: Uuid,
     id: Uuid,
     patch: Option<&JsonObject>,
+    acknowledge_changes: bool,
 ) -> AppResult<ToolCall> {
-    let request = restore(state, user_id, id).await?;
+    let restored = match restore(state, user_id, id).await? {
+        Err(Unrestorable::Removed(message)) => {
+            // Unless the call is not the user's or already left the outbox.
+            log::find(&state.db, user_id, id)
+                .await?
+                .filter(|call| call.status == Status::Queued)
+                .ok_or(AppError::NotFound)?;
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "tool_removed",
+                message,
+            ));
+        }
+        Ok(restored) if restored.changed && !acknowledge_changes => {
+            return Err(AppError::coded(
+                StatusCode::CONFLICT,
+                "tool_changed",
+                format!(
+                    "{} changed since this call was queued. Review the call against the tool \
+                     as it is now, then approve it again.",
+                    restored.tool.name
+                ),
+            ));
+        }
+        restored => restored.map_err(Unrestorable::message),
+    };
     let (request, arguments) = match patch.filter(|patch| !patch.is_empty()) {
-        None => (request, None),
+        None => (restored, None),
         Some(patch) => {
-            let Ok(request) = request else {
+            let Ok(restored) = restored else {
                 return Err(undecidable(state, user_id, id).await);
             };
-            let edited = request
+            let edited = restored
+                .call
                 .edited(patch)
                 .map_err(|err| AppError::BadRequest(format!("Invalid edit: {err}")))?;
             let arguments = edited.log_arguments();
-            (Ok(edited), Some(arguments))
+            let restored = Restored {
+                call: edited,
+                ..restored
+            };
+            (Ok(restored), Some(arguments))
         }
     };
     let Some(call) =
@@ -445,12 +542,20 @@ pub async fn approve<S: Service>(
     };
     // Only this request won the decision, so the call must now run. The
     // stored request is no longer needed (best-effort: the sweep drops it
-    // anyway), but its row stays for the outcome.
-    if let Err(err) =
-        sqlx::query("UPDATE outbox_requests SET request = NULL WHERE tool_call_id = $1")
-            .bind(id)
-            .execute(&state.db)
-            .await
+    // anyway), but its row stays for the outcome. The call is logged with
+    // the tool it runs as.
+    let hash = request
+        .as_ref()
+        .ok()
+        .map(|restored| restored.tool.hash.clone());
+    if let Err(err) = sqlx::query(
+        "WITH dropped AS (UPDATE outbox_requests SET request = NULL WHERE tool_call_id = $1)
+         UPDATE tool_calls SET tool_hash = COALESCE($2, tool_hash) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(hash)
+    .execute(&state.db)
+    .await
     {
         tracing::warn!(%id, error = ?err, "dropping an approved call's stored request");
     }
@@ -466,7 +571,7 @@ async fn run_approved<S: Service>(
     state: &AppState<S>,
     user_id: Uuid,
     call: ToolCall,
-    request: Result<Box<dyn Call<S>>, String>,
+    request: Result<Restored<S>, String>,
 ) -> AppResult<ToolCall> {
     let started = Instant::now();
     let principal = AgentPrincipal {
@@ -475,9 +580,16 @@ async fn run_approved<S: Service>(
     };
     let (mut outcome, logged, stopped) =
         match admit_approved(state, principal, &call, request).await {
-            Ok((linked, request, session)) => {
+            Ok((linked, restored, session)) => {
                 let (outcome, logged) = pipeline::execute(
-                    state, user_id, &call.tool, linked, request, session, call.id, started,
+                    state,
+                    user_id,
+                    restored.tool,
+                    linked,
+                    restored.call,
+                    session,
+                    call.id,
+                    started,
                 )
                 .await;
                 (outcome, logged, None)
@@ -508,13 +620,9 @@ async fn admit_approved<S: Service>(
     state: &AppState<S>,
     principal: AgentPrincipal,
     call: &ToolCall,
-    request: Result<Box<dyn Call<S>>, String>,
-) -> Result<(Linked<S::Account>, Box<dyn Call<S>>, Permissions<S::Scope>), Stop> {
-    let request = request.map_err(Stop::error)?;
-    let tool = state
-        .registry
-        .find(&call.tool)
-        .ok_or_else(|| Stop::error(format!("{} no longer exists", call.tool)))?;
+    request: Result<Restored<S>, String>,
+) -> Result<(Linked<S::Account>, Restored<S>, Permissions<S::Scope>), Stop> {
+    let restored = request.map_err(Stop::error)?;
     let session = sessions::permissions(&state.db, principal.user_id, principal.session_id)
         .await
         .map_err(|err| {
@@ -522,8 +630,16 @@ async fn admit_approved<S: Service>(
             Stop::error("the connection's permissions could not be read")
         })?
         .ok_or_else(|| Stop::error(pipeline::REVOKED))?;
-    let linked = pipeline::admit(state, principal, &session, tool, request.as_ref()).await?;
-    Ok((linked, request, session))
+    let cx = CallContext {
+        user_id: principal.user_id,
+        session_id: principal.session_id,
+        permissions: &session,
+        tool: &restored.tool,
+        approving: true,
+    };
+    // Approving it is what the outbox asked for.
+    let (_, linked) = pipeline::admit(state, &cx, restored.call.as_ref()).await?;
+    Ok((linked, restored, session))
 }
 
 pub async fn discard<S: Service>(

@@ -793,3 +793,288 @@ async fn public_routes_skip_the_csrf_guard(db: PgPool) {
     assert_eq!(public.status.as_u16(), 200);
     assert_eq!(public.body, b"got event=ping");
 }
+
+/// The test service's tools plus raw ones, as a bridge would register them.
+fn with_raw(
+    raw: impl IntoIterator<Item = crate::Tool<TestService>>,
+) -> Vec<crate::Tool<TestService>> {
+    let mut tools = testing::test_tools();
+    tools.extend(raw);
+    tools
+}
+
+fn read_only() -> Option<rmcp::model::ToolAnnotations> {
+    Some(rmcp::model::ToolAnnotations::new().read_only(true))
+}
+
+#[sqlx::test(migrations = false)]
+async fn tools_defined_by_data_are_served_and_replaced_at_run_time(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("good", false).await;
+    let diff = h
+        .state
+        .replace_tools(with_raw([
+            testing::raw_tool("upstream_search", read_only()),
+            testing::raw_tool("upstream_purge", None),
+        ]))
+        .unwrap();
+    assert_eq!(diff.added, ["upstream_search", "upstream_purge"]);
+    assert!(diff.changed.is_empty() && diff.removed.is_empty());
+
+    // Served with their definitions as they are, before the built-in tools.
+    let listed = h.rpc("tools/list", json!({})).await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names[5..],
+        [
+            "upstream_search",
+            "upstream_purge",
+            "check_outbox",
+            "discard_outbox"
+        ]
+    );
+    let search = &tools[5];
+    assert_eq!(search["description"], "Upstream upstream_search.");
+    assert_eq!(search["inputSchema"]["additionalProperties"], json!({}));
+    assert_eq!(search["annotations"]["readOnlyHint"], true);
+
+    // The dashboard tells their classes apart: no annotations is destructive.
+    let infos = h.dashboard(Method::GET, "/api/tools", None).await.json();
+    let purge = infos
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "upstream_purge")
+        .unwrap();
+    assert_eq!(purge["kind"], "write");
+    assert_eq!(purge["destructive"], true);
+    assert_eq!(purge["retry_safe"], true);
+    assert_eq!(purge["hash"].as_str().unwrap().len(), 64);
+
+    // Results pass through; an error result is logged as an error.
+    let found = h.call("upstream_search", json!({ "folder": "work" })).await;
+    assert_eq!(found["isError"], false);
+    assert!(
+        text(&found).starts_with("upstream_search called with"),
+        "{found}"
+    );
+    assert_eq!(h.last_call().await["status"], "ok");
+    let refused = h.call("upstream_search", json!({ "fail": true })).await;
+    assert_eq!(refused["isError"], true);
+    let logged = h.last_call().await;
+    assert_eq!(logged["status"], "error");
+    assert!(
+        logged["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("upstream refused")
+    );
+    assert_eq!(logged["tool_hash"], search_hash(&h, "upstream_search"));
+
+    // Arguments must be an object; the rest is the tool's to check.
+    let response = send(
+        &h.app,
+        testing::mcp_request(
+            &h.token,
+            "tools/call",
+            json!({ "name": "upstream_search", "arguments": { "fail": "yes" } }),
+        ),
+    )
+    .await;
+    assert_eq!(response.json()["result"]["isError"], false);
+
+    // A set of tools that cannot be served leaves the current one.
+    let duplicate = with_raw([
+        testing::raw_tool("upstream_search", None),
+        testing::raw_tool("upstream_search", None),
+    ]);
+    assert!(h.state.replace_tools(duplicate).is_err());
+    let reserved = with_raw([testing::raw_tool("check_outbox", None)]);
+    assert!(h.state.replace_tools(reserved).is_err());
+    assert!(h.tool_names().await.contains(&"upstream_purge".to_owned()));
+
+    // Replaced: a changed tool, a removed one, and calls of it are unknown.
+    let diff = h
+        .state
+        .replace_tools(with_raw([testing::raw_tool("upstream_search", None)]))
+        .unwrap();
+    assert_eq!(diff.changed, ["upstream_search"]);
+    assert_eq!(diff.removed, ["upstream_purge"]);
+    assert!(!h.tool_names().await.contains(&"upstream_purge".to_owned()));
+    let gone = h
+        .rpc(
+            "tools/call",
+            json!({ "name": "upstream_purge", "arguments": {} }),
+        )
+        .await;
+    assert!(
+        gone["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool")
+    );
+}
+
+async fn queue_purge(h: &Harness, folder: &str) -> String {
+    let result = h.call("upstream_purge", json!({ "folder": folder })).await;
+    assert_eq!(result["structuredContent"]["status"], "queued", "{result}");
+    result["structuredContent"]["tool_call_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn search_hash(h: &Harness, name: &str) -> String {
+    h.state.tools().find(name).unwrap().hash.clone()
+}
+
+#[sqlx::test(migrations = false)]
+async fn outbox_calls_whose_tool_changed_need_review(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("good", false).await;
+    h.state
+        .replace_tools(with_raw([testing::raw_tool("upstream_purge", None)]))
+        .unwrap();
+    let policy = json!({ "defaults": { "destructive": "outbox" } });
+    let patched = h.patch_session(json!({ "tool_policy": policy })).await;
+    assert_eq!(patched.status.as_u16(), 200, "{}", patched.json());
+
+    let id = queue_purge(&h, "work").await;
+    let detail_uri = format!("/api/tool-calls/{id}");
+    let detail = h.dashboard(Method::GET, &detail_uri, None).await.json();
+    assert_eq!(detail["tool_info"]["name"], "upstream_purge");
+    assert_eq!(detail["tool_changed"], false);
+    assert_eq!(detail["tool_removed"], false);
+    let queued_hash = detail["tool_info"]["hash"].clone();
+
+    // The tool changes upstream: approving needs the user to say they
+    // reviewed it against the tool as it is now.
+    let changed = rmcp::model::ToolAnnotations::new().destructive(true);
+    h.state
+        .replace_tools(with_raw([testing::raw_tool(
+            "upstream_purge",
+            Some(changed),
+        )]))
+        .unwrap();
+    let detail = h.dashboard(Method::GET, &detail_uri, None).await.json();
+    assert_eq!(detail["tool_changed"], true);
+    // The outbox still shows the tool as it was queued.
+    assert_eq!(detail["tool_info"]["hash"], queued_hash);
+    let approve = format!("/api/tool-calls/{id}/approve");
+    let refused = h.dashboard(Method::POST, &approve, None).await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(refused.json()["error"], "tool_changed");
+    let approved = h
+        .dashboard(
+            Method::POST,
+            &approve,
+            Some(json!({ "acknowledge_changes": true })),
+        )
+        .await;
+    assert_eq!(approved.status.as_u16(), 200, "{}", approved.json());
+    let approved = approved.json();
+    assert_eq!(approved["status"], "ok");
+    // Logged with the definition it ran as.
+    assert_eq!(approved["tool_hash"], search_hash(&h, "upstream_purge"));
+
+    // A removed tool can only be discarded.
+    let id = queue_purge(&h, "home").await;
+    h.state.replace_tools(testing::test_tools()).unwrap();
+    let detail = h
+        .dashboard(Method::GET, &format!("/api/tool-calls/{id}"), None)
+        .await
+        .json();
+    assert_eq!(detail["tool_removed"], true);
+    assert_eq!(detail["tool_info"]["name"], "upstream_purge");
+    let approve = format!("/api/tool-calls/{id}/approve");
+    let refused = h
+        .dashboard(
+            Method::POST,
+            &approve,
+            Some(json!({ "acknowledge_changes": true })),
+        )
+        .await;
+    assert_eq!(refused.status.as_u16(), 409);
+    assert_eq!(refused.json()["error"], "tool_removed");
+    let discarded = h
+        .dashboard(Method::POST, &format!("/api/tool-calls/{id}/discard"), None)
+        .await;
+    assert_eq!(discarded.json()["status"], "discarded");
+}
+
+#[sqlx::test(migrations = false)]
+async fn tool_policies_set_actions_per_class_and_per_tool(db: PgPool) {
+    let h = Harness::new(db).await;
+    h.link("good", false).await;
+    let policy = json!({
+        "defaults": { "read": "allow", "write": "outbox", "destructive": "deny" },
+        "tools": { "create_note": "allow" },
+    });
+    let patched = h.patch_session(json!({ "tool_policy": policy })).await;
+    assert_eq!(patched.status.as_u16(), 200, "{}", patched.json());
+    assert_eq!(patched.json()["tool_policy"], policy);
+
+    let names = h.tool_names().await;
+    assert!(!names.contains(&"delete_note".to_owned()), "{names:?}");
+    let created = h
+        .call("create_note", json!({ "folder": "work", "text": "now" }))
+        .await;
+    assert_eq!(created["isError"], false);
+    assert_eq!(h.service().upstream.lock().unwrap().notes.len(), 1);
+    let deleted = h.call("delete_note", json!({ "id": 1 })).await;
+    assert_eq!(deleted["isError"], true);
+    assert_eq!(h.last_call().await["status"], "denied");
+
+    let uri = format!("/api/sessions/{}/tools", h.session_id);
+    let tools = h.dashboard(Method::GET, &uri, None).await.json();
+    let action = |name: &str| {
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()
+            .clone();
+        (tool["action"].clone(), tool["source"].clone())
+    };
+    assert_eq!(action("create_note"), (json!("allow"), json!("tool")));
+    assert_eq!(action("delete_note"), (json!("deny"), json!("class")));
+    assert_eq!(action("get_note"), (json!("allow"), json!("class")));
+
+    // Tools the service adds later get their class's action.
+    h.state
+        .replace_tools(with_raw([testing::raw_tool("upstream_purge", None)]))
+        .unwrap();
+    assert!(!h.tool_names().await.contains(&"upstream_purge".to_owned()));
+
+    // The service has the last word: here, calls on one folder wait.
+    h.service().upstream.lock().unwrap().decide_for_folder =
+        Some(("inbox".into(), super::Decision::Outbox));
+    let waiting = h
+        .call("create_note", json!({ "folder": "inbox", "text": "later" }))
+        .await;
+    assert_eq!(waiting["structuredContent"]["status"], "queued");
+
+    // Read-only caps every policy, and the service cannot lift it.
+    h.patch_session(json!({ "read_only": true })).await;
+    h.service().upstream.lock().unwrap().decide_for_folder =
+        Some(("work".into(), super::Decision::Run));
+    let refused = h
+        .call("create_note", json!({ "folder": "work", "text": "no" }))
+        .await;
+    assert!(text(&refused).contains("read-only"), "{refused}");
+
+    // Built-in tools are not the user's to configure; null returns the
+    // session to allowed_tools and use_outbox.
+    let bad = h
+        .patch_session(json!({ "tool_policy": { "tools": { "check_outbox": "deny" } } }))
+        .await;
+    assert_eq!(bad.status.as_u16(), 400);
+    h.patch_session(json!({ "tool_policy": null, "read_only": false }))
+        .await;
+    assert!(h.tool_names().await.contains(&"delete_note".to_owned()));
+}

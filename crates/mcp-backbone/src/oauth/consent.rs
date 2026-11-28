@@ -17,7 +17,7 @@ use crate::{
     auth::CurrentUser,
     crypto::{hash_token, random_token},
     error::{AppError, AppResult},
-    sessions,
+    sessions::{self, ToolPolicy},
     state::Core,
 };
 
@@ -119,6 +119,11 @@ pub async fn decide(
 
     let outcome = if decision.approve {
         let use_outbox = decision.use_outbox.filter(|_| state.features.outbox);
+        let tool_policy = state
+            .default_tool_policy
+            .as_deref()
+            .cloned()
+            .map(|policy| policy.with_outbox_choice(use_outbox));
         let session_id = upsert_session(
             &mut tx,
             user.id,
@@ -126,6 +131,7 @@ pub async fn decide(
             name,
             decision.read_only,
             use_outbox,
+            tool_policy,
         )
         .await?;
         ("code", issue_code(&mut tx, session_id, &request).await?)
@@ -141,7 +147,8 @@ pub async fn decide(
     Ok(Json(json!({ "redirect_to": redirect_to })))
 }
 
-/// Re-authorizing a client reuses the user's active session for it.
+/// Re-authorizing a client reuses the user's active session for it, with
+/// the tool policy it has.
 async fn upsert_session(
     tx: &mut PgConnection,
     user_id: Uuid,
@@ -149,6 +156,7 @@ async fn upsert_session(
     name: Option<String>,
     read_only: Option<bool>,
     use_outbox: Option<bool>,
+    tool_policy: Option<ToolPolicy>,
 ) -> sqlx::Result<Uuid> {
     let origin = redirect_uri::origin(&request.redirect_uri);
     let default_name = request
@@ -157,8 +165,9 @@ async fn upsert_session(
         .or_else(|| origin.clone())
         .unwrap_or_else(|| request.client_id.clone());
     sqlx::query_scalar(
-        "INSERT INTO agent_sessions (user_id, client_id, name, origin, read_only, use_outbox)
-         VALUES ($1, $2, COALESCE($3, $4), $5, COALESCE($6, false), COALESCE($7, false))
+        "INSERT INTO agent_sessions (user_id, client_id, name, origin, read_only, use_outbox,
+                                     tool_policy)
+         VALUES ($1, $2, COALESCE($3, $4), $5, COALESCE($6, false), COALESCE($7, false), $8)
          ON CONFLICT (user_id, client_id) WHERE revoked_at IS NULL DO UPDATE SET
              name = COALESCE($3, agent_sessions.name),
              origin = EXCLUDED.origin,
@@ -173,6 +182,7 @@ async fn upsert_session(
     .bind(origin)
     .bind(read_only)
     .bind(use_outbox)
+    .bind(tool_policy.map(sqlx::types::Json))
     .fetch_one(tx)
     .await
 }

@@ -251,7 +251,7 @@ pub async fn schema(db: &PgPool) -> Vec<String> {
 }
 
 #[cfg(test)]
-pub use self::notes::{TestService, state, state_on, test_app, test_tools};
+pub use self::notes::{TestService, raw_tool, state, state_on, test_app, test_tools};
 
 /// A service for the framework's own tests: notes in folders, kept in
 /// memory, as an upstream account would keep them.
@@ -269,7 +269,8 @@ pub(crate) mod notes {
     use crate::{
         Access, Failure, Info, Linked, Refusal, Scope, Stop,
         links::{LinkStore, NewLink, token_hash},
-        mcp::{Effect, NoArgs, Targets, Tool},
+        mcp::{Decision, Effect, NoArgs, RawRequest, Targets, Tool},
+        service::CallContext,
     };
 
     pub static INFO: Info = Info {
@@ -306,6 +307,9 @@ pub(crate) mod notes {
         pub requests: usize,
         /// Whether [`Service::start`] ran.
         pub started: bool,
+        /// What [`Service::decide`] says instead of the session's
+        /// permissions, for calls that act on this folder.
+        pub decide_for_folder: Option<(String, Decision)>,
     }
 
     #[derive(Clone, Default)]
@@ -600,6 +604,22 @@ pub(crate) mod notes {
             Ok(())
         }
 
+        async fn decide(
+            &self,
+            _: &Core,
+            _: &CallContext<'_, Self>,
+            target: &Target,
+            default: Decision,
+        ) -> Decision {
+            let upstream = self.upstream.lock().unwrap();
+            match (&upstream.decide_for_folder, target) {
+                (Some((folder, decision)), Target::Folder(target)) if folder == target => {
+                    decision.clone()
+                }
+                _ => default,
+            }
+        }
+
         fn classify(&self, error: &Error) -> Failure {
             match error {
                 Error::Unauthorized => Failure::Unauthorized,
@@ -635,6 +655,54 @@ pub(crate) mod notes {
                 .into()),
             }
         }
+    }
+
+    /// A tool defined by data, as a bridge to another MCP server would
+    /// register it: it says what it was called with, and fails as told.
+    pub fn raw_tool(
+        name: &str,
+        annotations: Option<rmcp::model::ToolAnnotations>,
+    ) -> Tool<TestService> {
+        let schema = json!({
+            "type": "object",
+            "properties": { "folder": { "type": "string" }, "fail": { "type": "boolean" } },
+            "additionalProperties": {}
+        });
+        let mut definition = rmcp::model::Tool::new(
+            name.to_owned(),
+            format!("Upstream {name}."),
+            Arc::new(schema.as_object().unwrap().clone()),
+        );
+        let effect = Effect::from_annotations(annotations.as_ref());
+        definition.annotations = annotations;
+        Tool::raw(definition, effect, |_, arguments| {
+            match arguments.get("folder").and_then(|folder| folder.as_str()) {
+                Some(folder) => Target::Folder(folder.to_owned()),
+                None => Target::None,
+            }
+        })
+        .run(
+            |account: Account, request: RawRequest, _: Folders| async move {
+                let count = account.count().await?;
+                let said = format!(
+                    "{} called with {}",
+                    request.tool.name,
+                    Value::Object(request.arguments.clone())
+                );
+                Ok(crate::Output::Result(match request.arguments.get("fail") {
+                    Some(Value::Bool(true)) => {
+                        rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(
+                            format!("upstream refused: {said}"),
+                        )])
+                    }
+                    _ => {
+                        rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+                            format!("{said} ({count} notes)"),
+                        )])
+                    }
+                }))
+            },
+        )
     }
 
     impl TestService {
@@ -709,10 +777,10 @@ pub(crate) mod notes {
             outbox: true,
             push: false,
         };
-        AppState {
-            core: Core::new(config, info, db, features),
-            registry: Arc::new(crate::mcp::Registry::new(test_tools(), true)),
-            service: Arc::new(service),
-        }
+        AppState::new(
+            Core::new(config, info, db, features),
+            Arc::new(service),
+            crate::mcp::Registry::new(test_tools(), true),
+        )
     }
 }

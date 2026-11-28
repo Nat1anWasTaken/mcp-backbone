@@ -21,6 +21,11 @@ pub enum Output {
         content: Vec<ContentBlock>,
         logged: Option<Value>,
     },
+    /// A whole tool result, sent as it is, e.g. one another MCP server
+    /// returned. When it is an error (`isError`), the call is logged as
+    /// one, with its text as the error. The log keeps its structured
+    /// content, or else its text.
+    Result(CallToolResult),
 }
 
 impl Output {
@@ -52,6 +57,15 @@ impl Output {
             }
             Self::Done => (success(render(None)), None),
             Self::Content { content, logged } => (CallToolResult::success(content), logged),
+            Self::Result(result) => {
+                let text = text_of(&result);
+                let logged = match &result.structured_content {
+                    Some(value) => Some(log::bounded(value.clone(), &value.to_string())),
+                    None if text.is_empty() => None,
+                    None => Some(log::bounded(Value::String(text.clone()), &text)),
+                };
+                (result, logged)
+            }
         }
     }
 }
@@ -63,6 +77,16 @@ pub fn render(value: Option<&Value>) -> String {
         Some(value) => serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
         None => "Done.".to_owned(),
     }
+}
+
+/// The text blocks of a result, one per line.
+pub(crate) fn text_of(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn success(text: String) -> CallToolResult {
@@ -118,6 +142,15 @@ mod tests {
         assert_eq!(text(&result), "null");
         assert_eq!(result.structured_content, None);
         assert_eq!(logged, Some(Value::Null));
+
+        let passed = CallToolResult::error(vec![ContentBlock::text("upstream says no")]);
+        let (result, logged) = Output::Result(passed.clone()).into_parts();
+        assert_eq!(result, passed);
+        assert_eq!(logged, Some(json!("upstream says no")));
+        let mut structured = success("{}".into());
+        structured.structured_content = Some(json!({ "results": [] }));
+        let (_, logged) = Output::Result(structured).into_parts();
+        assert_eq!(logged, Some(json!({ "results": [] })));
 
         let (result, _) = vec![1, 2].into_output().into_parts();
         assert_eq!(result.structured_content, None);

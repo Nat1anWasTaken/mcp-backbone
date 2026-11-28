@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 use sqlx::{FromRow, PgExecutor, PgPool};
 use uuid::Uuid;
 
-use crate::oauth::AgentPrincipal;
+use super::tools::Tool;
+use crate::{oauth::AgentPrincipal, service::Service};
 
 const MAX_STRING_CHARS: usize = 2000;
 /// Longer strings of parsed arguments are logged by length only, as are
@@ -54,40 +55,58 @@ pub struct ToolCall {
     pub created_at: DateTime<Utc>,
     pub outbox_expires_at: Option<DateTime<Utc>>,
     pub decided_at: Option<DateTime<Utc>>,
+    /// The hash of the tool's definition when it was called (see
+    /// [`Tool::hash`]); `None` for calls logged before hashes were.
+    pub tool_hash: Option<String>,
 }
 
 /// The parts of a call known before it runs.
 pub struct NewCall {
     user_id: Uuid,
     session_id: Uuid,
-    tool: &'static str,
+    tool: String,
+    tool_hash: String,
     arguments: Value,
 }
 
 impl NewCall {
-    /// A call with its parsed arguments, as the request logs them.
-    pub fn new(principal: AgentPrincipal, tool: &'static str, arguments: &Value) -> Self {
+    /// A call of `tool` with its parsed arguments, as the request logs them.
+    pub fn new<S: Service>(principal: AgentPrincipal, tool: &Tool<S>, arguments: &Value) -> Self {
         Self::with(principal, tool, redact(arguments, truncate))
     }
 
-    /// A call whose arguments did not parse.
-    pub fn unparsed(principal: AgentPrincipal, tool: &'static str, arguments: &Value) -> Self {
-        let arguments = redact(arguments, |text| match text.chars().count() {
-            ..=MAX_RAW_STRING_CHARS => text.to_owned(),
-            chars => format!("[{chars} characters]"),
-        });
-        Self::with(principal, tool, arguments)
+    /// A call of `tool` whose arguments did not parse.
+    pub fn unparsed<S: Service>(
+        principal: AgentPrincipal,
+        tool: &Tool<S>,
+        arguments: &Value,
+    ) -> Self {
+        Self::with(principal, tool, redact_raw(arguments))
     }
 
-    fn with(principal: AgentPrincipal, tool: &'static str, arguments: Value) -> Self {
+    fn with<S: Service>(principal: AgentPrincipal, tool: &Tool<S>, arguments: Value) -> Self {
+        Self::named(principal, &tool.name, &tool.hash, arguments)
+    }
+
+    fn named(principal: AgentPrincipal, tool: &str, hash: &str, arguments: Value) -> Self {
         let text = arguments.to_string();
         Self {
             user_id: principal.user_id,
             session_id: principal.session_id,
-            tool,
+            tool: tool.to_owned(),
+            tool_hash: hash.to_owned(),
             arguments: bounded(arguments, &text),
         }
     }
+}
+
+/// Arguments that did not parse, as the log keeps them: they may be
+/// anything, so only short strings stay.
+fn redact_raw(arguments: &Value) -> Value {
+    redact(arguments, |text| match text.chars().count() {
+        ..=MAX_RAW_STRING_CHARS => text.to_owned(),
+        chars => format!("[{chars} characters]"),
+    })
 }
 
 /// Parsed arguments as the log keeps them: long strings truncated, and the
@@ -114,7 +133,7 @@ macro_rules! select_calls {
             $with,
             " SELECT t.id, t.agent_session_id AS session_id, s.name AS session_name, t.tool,
                      t.arguments, t.original_arguments, t.status, t.result, t.error, t.duration_ms, t.created_at,
-                     t.outbox_expires_at, t.decided_at
+                     t.outbox_expires_at, t.decided_at, t.tool_hash
               FROM ",
             $source,
             " t JOIN agent_sessions s ON s.id = t.agent_session_id ",
@@ -172,18 +191,19 @@ async fn insert_as(
 ) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO tool_calls (id, user_id, agent_session_id, tool, arguments, status, error,
-                                 duration_ms, outbox_expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                                 duration_ms, outbox_expires_at, tool_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(call.user_id)
     .bind(call.session_id)
-    .bind(call.tool)
+    .bind(&call.tool)
     .bind(&call.arguments)
     .bind(status)
     .bind(ended.map(|(error, _)| error))
     .bind(ended.map(|(_, duration)| millis(duration)))
     .bind(outbox_expires_at)
+    .bind(&call.tool_hash)
     .execute(db)
     .await?;
     Ok(())
@@ -400,7 +420,13 @@ mod tests {
             "text": long,
             "nested": [{ "caption": "short" }],
         });
-        let redacted = NewCall::new(principal(), "send_message", &arguments).arguments;
+        let redacted = NewCall::named(
+            principal(),
+            "send_message",
+            "",
+            redact(&arguments, truncate),
+        )
+        .arguments;
         assert_eq!(redacted["peer"], "me");
         assert_eq!(redacted["nested"], json!([{ "caption": "short" }]));
         let text = redacted["text"].as_str().unwrap();
@@ -421,7 +447,8 @@ mod tests {
             "text": huge_text,
             "short_base64": "QUJD",
         });
-        let logged = NewCall::new(principal(), "send_file", &arguments).arguments;
+        let logged =
+            NewCall::named(principal(), "send_file", "", redact(&arguments, truncate)).arguments;
         assert_eq!(
             logged,
             json!({
@@ -448,7 +475,7 @@ mod tests {
             "base64": "QUJD".repeat(100),
             "list": ["x".repeat(MAX_RAW_STRING_CHARS), 7],
         });
-        let logged = NewCall::unparsed(principal(), "send_file", &arguments).arguments;
+        let logged = NewCall::named(principal(), "send_file", "", redact_raw(&arguments)).arguments;
         assert_eq!(
             logged,
             json!({

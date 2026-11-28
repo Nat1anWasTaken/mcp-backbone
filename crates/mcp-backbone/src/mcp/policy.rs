@@ -3,16 +3,22 @@
 
 use std::fmt;
 
-use super::tools::{Action, Kind, Tool};
-use crate::{service::Service, sessions::Permissions};
+use super::tools::{Kind, Tool};
+use crate::{
+    service::Service,
+    sessions::{Permissions, ToolAction, ToolClass},
+    state::Features,
+};
 
 /// Why a call may not run. Displays as the message the agent receives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Denial {
     Disabled,
-    NotAllowed(&'static str),
+    NotAllowed(String),
     /// The session is read-only; the field names the upstream service.
     ReadOnly(&'static str),
+    /// The service refused the call, with what to tell the agent.
+    Service(String),
 }
 
 impl fmt::Display for Denial {
@@ -29,55 +35,138 @@ impl fmt::Display for Denial {
                 "This connection is read-only, so it cannot change anything in {service}. The \
                  user can allow write tools in the dashboard."
             ),
+            Self::Service(message) => f.write_str(message),
         }
     }
 }
 
-/// Whether the session may call the tool at all, judging by the session
-/// alone. `tools/list` shows exactly the tools that pass.
-pub fn check_tool<S: Service>(
+/// What becomes of a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Run,
+    /// The call waits in the user's outbox for approval.
+    Outbox,
+    Deny(Denial),
+}
+
+impl Decision {
+    pub fn is_denied(&self) -> bool {
+        matches!(self, Self::Deny(_))
+    }
+}
+
+/// Where a session's action for a tool comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The session's policy names the tool.
+    Tool,
+    /// The session's policy sets it for the tool's class.
+    Class,
+    /// The session's `allowed_tools` and `use_outbox`.
+    Legacy,
+    /// The session is read-only and the tool writes.
+    ReadOnly,
+    /// The session is disabled.
+    Disabled,
+    /// Built-in tools are always available to enabled sessions.
+    Builtin,
+}
+
+impl<S: Service> Tool<S> {
+    /// What the tool does, as permissions tell tools apart.
+    pub fn class(&self) -> ToolClass {
+        match (self.kind, self.destructive) {
+            (Kind::Read, _) => ToolClass::Read,
+            (Kind::Write, false) => ToolClass::Write,
+            (Kind::Write, true) => ToolClass::Destructive,
+        }
+    }
+}
+
+/// The session's action for `tool` and where it comes from, before the
+/// service has its say: the session's policy if it has one (and otherwise
+/// `allowed_tools` and `use_outbox`), capped by `read_only` and `enabled`.
+/// `Outbox` stays `Outbox` even when the server has no outbox;
+/// [`default_decision`] decides what that means.
+pub fn session_action<S: Service>(
     session: &Permissions<S::Scope>,
     tool: &Tool<S>,
-    service: &'static str,
-) -> Result<(), Denial> {
+) -> (ToolAction, Source) {
     if !session.enabled {
-        return Err(Denial::Disabled);
+        return (ToolAction::Deny, Source::Disabled);
     }
-    match tool.action {
-        // Always available, so calls queued before the user changed the
-        // settings can still be checked on or withdrawn.
-        Action::CheckOutbox | Action::DiscardOutbox => Ok(()),
-        Action::Service(_) => {
+    if tool.is_builtin() {
+        return (ToolAction::Allow, Source::Builtin);
+    }
+    if tool.kind == Kind::Write && session.read_only {
+        return (ToolAction::Deny, Source::ReadOnly);
+    }
+    match &session.tool_policy {
+        Some(policy) => match policy.action(&tool.name, tool.class()) {
+            (action, true) => (action, Source::Tool),
+            (action, false) => (action, Source::Class),
+        },
+        None => {
             let allowed = session
                 .allowed_tools
                 .as_ref()
-                .is_none_or(|allowed| allowed.iter().any(|name| name == tool.name));
-            if !allowed {
-                Err(Denial::NotAllowed(tool.name))
-            } else if tool.kind == Kind::Write && session.read_only {
-                Err(Denial::ReadOnly(service))
-            } else {
-                Ok(())
-            }
+                .is_none_or(|allowed| allowed.iter().any(|name| *name == tool.name));
+            let action = match (allowed, tool.kind == Kind::Write && session.use_outbox) {
+                (false, _) => ToolAction::Deny,
+                (true, true) => ToolAction::Outbox,
+                (true, false) => ToolAction::Allow,
+            };
+            (action, Source::Legacy)
         }
     }
 }
 
-/// Whether the call goes to the user's outbox instead of running.
-pub fn goes_to_outbox<S: Service>(
-    outbox_enabled: bool,
+/// What becomes of a call of `tool`, judging by the session alone, before
+/// [`Service::decide`] has its say. `tools/list` shows the tools that are
+/// not denied (unless the service lists otherwise).
+///
+/// A session's `use_outbox` only takes effect when the server has an
+/// outbox; a policy that sends a tool to the outbox of a server without one
+/// denies it, since the user asked to approve its calls.
+pub fn default_decision<S: Service>(
+    features: Features,
     session: &Permissions<S::Scope>,
     tool: &Tool<S>,
-) -> bool {
-    outbox_enabled && !tool.is_builtin() && tool.kind == Kind::Write && session.use_outbox
+    service: &'static str,
+) -> Decision {
+    let (action, source) = session_action(session, tool);
+    match (action, source) {
+        (ToolAction::Allow, _) => Decision::Run,
+        (ToolAction::Outbox, Source::Legacy) if !features.outbox => Decision::Run,
+        (ToolAction::Outbox, _) if features.outbox => Decision::Outbox,
+        (ToolAction::Outbox, _) => Decision::Deny(Denial::NotAllowed(tool.name.to_string())),
+        (ToolAction::Deny, Source::Disabled) => Decision::Deny(Denial::Disabled),
+        (ToolAction::Deny, Source::ReadOnly) => Decision::Deny(Denial::ReadOnly(service)),
+        (ToolAction::Deny, _) => Decision::Deny(Denial::NotAllowed(tool.name.to_string())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use sqlx::types::Json;
+
     use super::*;
     use crate::{
         mcp::tools::Registry,
+        sessions::{KindDefaults, ToolPolicy},
         testing::{TestService, test_tools},
+    };
+
+    const OUTBOX: Features = Features {
+        outbox: true,
+        push: false,
+    };
+    const NO_OUTBOX: Features = Features {
+        outbox: false,
+        push: false,
     };
 
     fn registry() -> Registry<TestService> {
@@ -88,17 +177,25 @@ mod tests {
         Permissions::default()
     }
 
+    fn decide(
+        features: Features,
+        session: &Permissions<<TestService as Service>::Scope>,
+        tool: &Tool<TestService>,
+    ) -> Decision {
+        default_decision(features, session, tool, "Notes")
+    }
+
     #[test]
-    fn tool_checks() {
+    fn legacy_sessions() {
         let registry = registry();
         let read = registry.find("get_note").unwrap();
         let write = registry.find("create_note").unwrap();
         let waiting = registry.find("check_outbox").unwrap();
         let withdraw = registry.find("discard_outbox").unwrap();
-        let check = |session: &Permissions<_>, tool| check_tool(session, tool, "Notes");
-        assert_eq!(check(&session(), write), Ok(()));
-        assert_eq!(check(&session(), waiting), Ok(()));
-        assert_eq!(check(&session(), withdraw), Ok(()));
+        let run = |session: &Permissions<_>, tool| decide(OUTBOX, session, tool);
+        assert_eq!(run(&session(), write), Decision::Run);
+        assert_eq!(run(&session(), waiting), Decision::Run);
+        assert_eq!(run(&session(), withdraw), Decision::Run);
 
         let disabled = Permissions {
             enabled: false,
@@ -106,7 +203,7 @@ mod tests {
             ..session()
         };
         for tool in [read, write, waiting, withdraw] {
-            assert_eq!(check(&disabled, tool), Err(Denial::Disabled));
+            assert_eq!(run(&disabled, tool), Decision::Deny(Denial::Disabled));
         }
 
         let read_only = Permissions {
@@ -114,30 +211,33 @@ mod tests {
             use_outbox: true,
             ..session()
         };
-        assert_eq!(check(&read_only, read), Ok(()));
-        assert_eq!(check(&read_only, write), Err(Denial::ReadOnly("Notes")));
+        assert_eq!(run(&read_only, read), Decision::Run);
+        assert_eq!(
+            run(&read_only, write),
+            Decision::Deny(Denial::ReadOnly("Notes"))
+        );
         assert!(
             Denial::ReadOnly("Notes")
                 .to_string()
                 .contains("change anything in Notes")
         );
-        assert_eq!(check(&read_only, waiting), Ok(()));
-        assert_eq!(check(&read_only, withdraw), Ok(()));
+        assert_eq!(run(&read_only, waiting), Decision::Run);
+        assert_eq!(run(&read_only, withdraw), Decision::Run);
 
         let restricted = Permissions {
             allowed_tools: Some(vec!["create_note".into()]),
             ..session()
         };
-        assert_eq!(check(&restricted, write), Ok(()));
-        assert_eq!(check(&restricted, waiting), Ok(()));
+        assert_eq!(run(&restricted, write), Decision::Run);
+        assert_eq!(run(&restricted, waiting), Decision::Run);
         assert_eq!(
-            check(&restricted, read),
-            Err(Denial::NotAllowed("get_note"))
+            run(&restricted, read),
+            Decision::Deny(Denial::NotAllowed("get_note".into()))
         );
     }
 
     #[test]
-    fn the_outbox_applies_to_write_tools_when_enabled() {
+    fn the_legacy_outbox_applies_to_write_tools_when_enabled() {
         let registry = registry();
         let outboxed = Permissions {
             use_outbox: true,
@@ -146,10 +246,78 @@ mod tests {
         let write = registry.find("delete_note").unwrap();
         let read = registry.find("get_note").unwrap();
         let discard = registry.find("discard_outbox").unwrap();
-        assert!(goes_to_outbox(true, &outboxed, write));
-        assert!(!goes_to_outbox(true, &outboxed, read));
-        assert!(!goes_to_outbox(true, &outboxed, discard));
-        assert!(!goes_to_outbox(false, &outboxed, write));
-        assert!(!goes_to_outbox(true, &session(), write));
+        assert_eq!(decide(OUTBOX, &outboxed, write), Decision::Outbox);
+        assert_eq!(decide(OUTBOX, &outboxed, read), Decision::Run);
+        assert_eq!(decide(OUTBOX, &outboxed, discard), Decision::Run);
+        assert_eq!(decide(NO_OUTBOX, &outboxed, write), Decision::Run);
+        assert_eq!(decide(OUTBOX, &session(), write), Decision::Run);
+    }
+
+    #[test]
+    fn policies_set_actions_per_class_and_per_tool() {
+        let registry = registry();
+        let read = registry.find("get_note").unwrap();
+        let write = registry.find("create_note").unwrap();
+        let destructive = registry.find("delete_note").unwrap();
+        assert_eq!(read.class(), ToolClass::Read);
+        assert_eq!(write.class(), ToolClass::Write);
+        assert_eq!(destructive.class(), ToolClass::Destructive);
+
+        let policy = ToolPolicy {
+            defaults: KindDefaults {
+                read: ToolAction::Allow,
+                write: ToolAction::Outbox,
+                destructive: ToolAction::Deny,
+            },
+            tools: BTreeMap::from([("create_note".to_owned(), ToolAction::Allow)]),
+        };
+        let session = Permissions {
+            tool_policy: Some(Json(policy)),
+            // Ignored once a policy is set.
+            allowed_tools: Some(vec![]),
+            use_outbox: true,
+            ..session()
+        };
+        assert_eq!(decide(OUTBOX, &session, read), Decision::Run);
+        assert_eq!(session_action(&session, read).1, Source::Class);
+        assert_eq!(decide(OUTBOX, &session, write), Decision::Run);
+        assert_eq!(session_action(&session, write).1, Source::Tool);
+        assert_eq!(
+            decide(OUTBOX, &session, destructive),
+            Decision::Deny(Denial::NotAllowed("delete_note".into()))
+        );
+
+        // A class sent to the outbox of a server without one is denied:
+        // the user asked to approve its calls.
+        let mut outboxed = session.clone();
+        outboxed.tool_policy = Some(Json(ToolPolicy {
+            defaults: KindDefaults {
+                write: ToolAction::Outbox,
+                destructive: ToolAction::Outbox,
+                ..KindDefaults::default()
+            },
+            ..ToolPolicy::default()
+        }));
+        assert_eq!(decide(OUTBOX, &outboxed, destructive), Decision::Outbox);
+        assert!(decide(NO_OUTBOX, &outboxed, destructive).is_denied());
+
+        // Read-only and disabled cap any policy.
+        let capped = Permissions {
+            read_only: true,
+            ..outboxed.clone()
+        };
+        assert_eq!(
+            decide(OUTBOX, &capped, write),
+            Decision::Deny(Denial::ReadOnly("Notes"))
+        );
+        assert_eq!(decide(OUTBOX, &capped, read), Decision::Run);
+        let disabled = Permissions {
+            enabled: false,
+            ..outboxed
+        };
+        assert_eq!(
+            decide(OUTBOX, &disabled, read),
+            Decision::Deny(Denial::Disabled)
+        );
     }
 }

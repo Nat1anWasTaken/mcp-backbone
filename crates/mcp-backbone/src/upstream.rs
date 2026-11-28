@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     error::AppError,
     links::LinkStore,
-    service::{Access, Failure, Service},
+    service::{Access, AccountRequest, Failure, Service},
     state::{AppState, Core},
 };
 
@@ -69,8 +69,37 @@ impl<S: Service> AppState<S> {
         F: Fn(S::Account) -> Fut,
         Fut: Future<Output = Result<T, S::Error>>,
     {
+        self.call_with(AccountRequest::user(user_id), op).await
+    }
+
+    /// Like [`Self::call`], with the account [`Service::account_for`] picks
+    /// to act on `target`, e.g. one of several the user linked.
+    pub async fn call_for<T, F, Fut>(
+        &self,
+        user_id: Uuid,
+        target: &S::Target,
+        op: F,
+    ) -> Result<T, CallError<S::Error>>
+    where
+        F: Fn(S::Account) -> Fut,
+        Fut: Future<Output = Result<T, S::Error>>,
+    {
+        self.call_with(AccountRequest::target(user_id, target), op)
+            .await
+    }
+
+    async fn call_with<T, F, Fut>(
+        &self,
+        wanted: AccountRequest<'_, S>,
+        op: F,
+    ) -> Result<T, CallError<S::Error>>
+    where
+        F: Fn(S::Account) -> Fut,
+        Fut: Future<Output = Result<T, S::Error>>,
+    {
         let service = &self.service;
-        let linked = match service.account(self, user_id).await {
+        let user_id = wanted.user_id;
+        let linked = match service.account_for(self, wanted).await {
             Ok(Access::Ready(linked)) => linked,
             Ok(Access::NotLinked) => return Err(CallError::NotLinked),
             Ok(Access::NeedsRelink) => return Err(CallError::NeedsRelink),
@@ -80,13 +109,17 @@ impl<S: Service> AppState<S> {
             }
             Err(err) => return Err(CallError::Internal(err)),
         };
+        let link = linked.link;
         let mut token_hash = linked.token_hash;
         let mut outcome = op(linked.account).await;
         if let Err(err) = &outcome
             && service.classify(err) == Failure::Unauthorized
             && service.can_refresh()
         {
-            match service.refresh(self, user_id, token_hash.as_deref()).await {
+            let renewed = service
+                .refresh_link(self, user_id, link.as_deref(), token_hash.as_deref())
+                .await;
+            match renewed {
                 Ok(Some(fresh)) => {
                     token_hash = fresh.token_hash;
                     outcome = op(fresh.account).await;
@@ -104,12 +137,12 @@ impl<S: Service> AppState<S> {
         }
         match outcome {
             Ok(value) => {
-                mark_ok(self, user_id, token_hash.as_deref()).await;
+                mark_ok(self, user_id, link.as_deref(), token_hash.as_deref()).await;
                 Ok(value)
             }
             Err(err) => {
                 if service.classify(&err) == Failure::Unauthorized {
-                    mark_rejected(self, user_id, token_hash.as_deref()).await;
+                    mark_rejected(self, user_id, link.as_deref(), token_hash.as_deref()).await;
                 }
                 Err(CallError::Upstream(err))
             }
@@ -117,27 +150,44 @@ impl<S: Service> AppState<S> {
     }
 }
 
-/// Records that the credential hashed `token_hash` just worked.
-pub(crate) async fn mark_ok(core: &Core, user_id: Uuid, token_hash: Option<&str>) {
+/// Records that the credential hashed `token_hash` of the user's link
+/// `link` just worked.
+pub(crate) async fn mark_ok(
+    core: &Core,
+    user_id: Uuid,
+    link: Option<&str>,
+    token_hash: Option<&str>,
+) {
+    let store = LinkStore::new(core);
     if let Some(hash) = token_hash
-        && let Err(err) = LinkStore::new(core).mark_ok(user_id, hash).await
+        && let Err(err) = store
+            .keyed(link.unwrap_or_default())
+            .mark_ok(user_id, hash)
+            .await
     {
         tracing::warn!(%user_id, error = ?err, "recording a working credential");
     }
 }
 
-/// Flags the link `needs_relink` after the upstream service rejected the
-/// credential hashed `token_hash`.
-pub(crate) async fn mark_rejected(core: &Core, user_id: Uuid, token_hash: Option<&str>) {
+/// Flags the user's link `link` `needs_relink` after the upstream service
+/// rejected the credential hashed `token_hash`.
+pub(crate) async fn mark_rejected(
+    core: &Core,
+    user_id: Uuid,
+    link: Option<&str>,
+    token_hash: Option<&str>,
+) {
     let Some(hash) = token_hash else {
         return;
     };
     let reason = format!("{} rejected the credential.", core.info.name);
-    match LinkStore::new(core)
+    let store = LinkStore::new(core);
+    match store
+        .keyed(link.unwrap_or_default())
         .mark_invalid(user_id, hash, &reason)
         .await
     {
-        Ok(true) => tracing::info!(%user_id, "credential rejected; needs re-link"),
+        Ok(true) => tracing::info!(%user_id, link, "credential rejected; needs re-link"),
         Ok(false) => {}
         Err(err) => tracing::warn!(%user_id, error = ?err, "flagging a link invalid"),
     }

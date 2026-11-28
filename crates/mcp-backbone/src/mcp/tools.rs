@@ -1,13 +1,21 @@
 //! The tool registry: the service's tools, plus `check_outbox` and
 //! `discard_outbox` when the outbox is enabled.
 
-use std::{collections::HashSet, future::Future, marker::PhantomData};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+    future::Future,
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use futures::future::BoxFuture;
 use rmcp::model::{JsonObject, Tool as Definition, ToolAnnotations};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::output::{IntoOutput, Output};
 use crate::service::Service;
@@ -43,6 +51,30 @@ impl Effect {
         }
     }
 
+    /// What a tool another MCP server defines does, judging by its
+    /// annotations with the defaults MCP gives missing hints: a tool is a
+    /// write unless `readOnlyHint` is true, destructive unless
+    /// `destructiveHint` is false, and not idempotent unless
+    /// `idempotentHint` is true. So a tool without annotations is
+    /// [`Effect::Destructive`].
+    ///
+    /// Annotations are hints from the other server: services should let
+    /// the user review tools they did not define.
+    pub fn from_annotations(annotations: Option<&ToolAnnotations>) -> Self {
+        let hint = |pick: fn(&ToolAnnotations) -> Option<bool>| annotations.and_then(pick);
+        if hint(|a| a.read_only_hint) == Some(true) {
+            return Self::Read;
+        }
+        match (
+            hint(|a| a.destructive_hint).unwrap_or(true),
+            hint(|a| a.idempotent_hint).unwrap_or(false),
+        ) {
+            (true, _) => Self::Destructive,
+            (false, true) => Self::Idempotent,
+            (false, false) => Self::Additive,
+        }
+    }
+
     fn annotations(self, title: &str, open_world: bool) -> ToolAnnotations {
         let annotations = ToolAnnotations::with_title(title).open_world(open_world);
         match self {
@@ -55,13 +87,17 @@ impl Effect {
     }
 }
 
+/// Text of a tool's definition: a literal for tools the service defines, or
+/// owned for tools defined by data, such as another MCP server's.
+pub type Text = Cow<'static, str>;
+
 /// A tool. Serializes as the dashboard's `ToolInfo`.
 #[derive(Serialize)]
 #[serde(bound = "")]
 pub struct Tool<S: Service> {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub description: &'static str,
+    pub name: Text,
+    pub title: Text,
+    pub description: Text,
     pub kind: Kind,
     /// What the tool does to the account.
     #[serde(skip)]
@@ -70,12 +106,24 @@ pub struct Tool<S: Service> {
     pub destructive: bool,
     /// For grouping in the dashboard, e.g. the API area it belongs to.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<&'static str>,
-    pub input_schema: std::sync::Arc<JsonObject>,
+    pub group: Option<Text>,
+    pub input_schema: Arc<JsonObject>,
     /// Hints for the dashboard's outbox editor, e.g. which fields are long
     /// text or may not be edited. Free-form JSON the dashboard reads.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui: Option<Value>,
+    /// Whatever else the service tells its dashboard about the tool, e.g.
+    /// when an upstream server first listed it. Free-form JSON.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
+    /// Whether a call may run again after the credential was renewed; see
+    /// [`Tool::retry_safe`].
+    #[serde(rename = "retry_safe")]
+    pub retries: bool,
+    /// Identifies the definition: it changes whenever the definition does,
+    /// so a call queued under an older one is noticed. Hex SHA-256 of the
+    /// MCP definition's JSON.
+    pub hash: String,
     #[serde(skip)]
     definition: Definition,
     #[serde(skip)]
@@ -253,10 +301,12 @@ pub struct ToolSpec<S> {
     effect: Effect,
     title: &'static str,
     description: &'static str,
-    group: Option<&'static str>,
+    group: Option<Text>,
     ui: Option<Value>,
+    extra: Option<Value>,
     summary: Summary,
     open_world: bool,
+    retries: Option<bool>,
     service: PhantomData<fn() -> S>,
 }
 
@@ -275,8 +325,10 @@ impl<S: Service> Tool<S> {
             description,
             group: None,
             ui: None,
+            extra: None,
             summary: Summary::default(),
             open_world: true,
+            retries: None,
             service: PhantomData,
         }
     }
@@ -291,8 +343,16 @@ impl<S: Service> Tool<S> {
     /// [`Effect::Additive`] one, which could have done part of its work
     /// before the rejection (uploaded a file, then failed to send it) and
     /// would do it twice.
+    ///
+    /// A tool may set it otherwise with [`ToolSpec::retry_safe`].
     pub fn retry_safe(&self) -> bool {
-        self.effect != Effect::Additive
+        self.retries
+    }
+
+    /// Whether `other` has the same definition and dashboard hints, so a
+    /// call queued with one may run as the other.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.hash == other.hash
     }
 
     pub(crate) fn is_builtin(&self) -> bool {
@@ -308,6 +368,34 @@ impl<S: Service> Tool<S> {
     ) -> Self {
         let annotations = effect.annotations(title, false);
         let definition = definition::<R>(name, title, description, annotations);
+        Self::assemble(Parts {
+            name: name.into(),
+            title: title.into(),
+            description: description.into(),
+            effect,
+            group: None,
+            ui: None,
+            extra: None,
+            retries: effect != Effect::Additive,
+            definition,
+            action,
+        })
+    }
+
+    fn assemble(parts: Parts<S>) -> Self {
+        let Parts {
+            name,
+            title,
+            description,
+            effect,
+            group,
+            ui,
+            extra,
+            retries,
+            definition,
+            action,
+        } = parts;
+        let hash = hash(&definition, ui.as_ref());
         Self {
             name,
             title,
@@ -315,19 +403,86 @@ impl<S: Service> Tool<S> {
             kind: effect.kind(),
             effect,
             destructive: effect == Effect::Destructive,
-            group: None,
+            group,
             input_schema: definition.input_schema.clone(),
-            ui: None,
+            ui,
+            extra,
+            retries,
+            hash,
             definition,
             action,
         }
     }
+
+    /// A tool defined by data, such as one another MCP server lists, which
+    /// is served with `definition` as it is. `targets` says what a call's
+    /// arguments act on, to check against the session's scope.
+    ///
+    /// Its arguments are only checked to be a JSON object: the tool's
+    /// `run` (or the server it forwards to) validates them.
+    pub fn raw(
+        definition: Definition,
+        effect: Effect,
+        targets: impl Fn(&Definition, &JsonObject) -> S::Target + Send + Sync + 'static,
+    ) -> RawToolSpec<S> {
+        RawToolSpec {
+            definition,
+            effect,
+            targets: Arc::new(targets),
+            group: None,
+            ui: None,
+            extra: None,
+            summary: Summary::default(),
+            retries: None,
+        }
+    }
+}
+
+/// What a [`Tool`] is assembled from.
+struct Parts<S: Service> {
+    name: Text,
+    title: Text,
+    description: Text,
+    effect: Effect,
+    group: Option<Text>,
+    ui: Option<Value>,
+    extra: Option<Value>,
+    retries: bool,
+    definition: Definition,
+    action: Action<S>,
+}
+
+/// Hex SHA-256 of a tool's definition and dashboard hints.
+fn hash(definition: &Definition, ui: Option<&Value>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(serde_json::to_vec(definition).unwrap_or_default());
+    hasher.update([0]);
+    hasher.update(serde_json::to_vec(&ui).unwrap_or_default());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl<S: Service> ToolSpec<S> {
     /// Groups the tool in the dashboard.
-    pub fn group(mut self, group: &'static str) -> Self {
-        self.group = Some(group);
+    pub fn group(mut self, group: impl Into<Text>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// What the service tells its dashboard about the tool; see [`Tool::extra`].
+    pub fn extra(mut self, extra: Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// Whether a call may run again after the upstream service rejected the
+    /// credential and it was renewed. Defaults to every tool but an
+    /// [`Effect::Additive`] one; see [`Tool::retry_safe`].
+    pub fn retry_safe(mut self, safe: bool) -> Self {
+        self.retries = Some(safe);
         self
     }
 
@@ -396,22 +551,23 @@ impl<S: Service> ToolSpec<S> {
             description,
             group,
             ui,
+            extra,
             summary,
             open_world,
+            retries,
             ..
         } = self;
         let annotations = effect.annotations(title, open_world);
         let definition = definition::<R>(name, title, description, annotations);
-        Tool {
-            name,
-            title,
-            description,
-            kind: effect.kind(),
+        Tool::assemble(Parts {
+            name: name.into(),
+            title: title.into(),
+            description: description.into(),
             effect,
-            destructive: effect == Effect::Destructive,
             group,
-            input_schema: definition.input_schema.clone(),
             ui,
+            extra,
+            retries: retries.unwrap_or(effect != Effect::Additive),
             definition,
             action: Action::Service(Box::new(move |args| {
                 let request = R::deserialize(args)?;
@@ -423,7 +579,176 @@ impl<S: Service> ToolSpec<S> {
                     summary,
                 }))
             })),
-        }
+        })
+    }
+}
+
+/// A raw tool's request: the definition it was parsed against, and its
+/// arguments as the agent (or the user, editing it in the outbox) gave them.
+#[derive(Debug, Clone)]
+pub struct RawRequest {
+    pub tool: Arc<Definition>,
+    pub arguments: JsonObject,
+}
+
+type RawTargets<S> = Arc<dyn Fn(&Definition, &JsonObject) -> <S as Service>::Target + Send + Sync>;
+
+type RawRun<S> = Arc<
+    dyn Fn(
+            <S as Service>::Account,
+            RawRequest,
+            <S as Service>::Scope,
+        ) -> BoxFuture<'static, Result<Output, <S as Service>::Error>>
+        + Send
+        + Sync,
+>;
+
+/// A tool defined by data being set up; see [`Tool::raw`]. Finish it with
+/// [`RawToolSpec::run`].
+#[must_use]
+pub struct RawToolSpec<S: Service> {
+    definition: Definition,
+    effect: Effect,
+    targets: RawTargets<S>,
+    group: Option<Text>,
+    ui: Option<Value>,
+    extra: Option<Value>,
+    summary: Summary,
+    retries: Option<bool>,
+}
+
+impl<S: Service> RawToolSpec<S> {
+    /// Groups the tool in the dashboard.
+    pub fn group(mut self, group: impl Into<Text>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    /// Hints for the dashboard's outbox editor; see [`Tool::ui`].
+    pub fn ui(mut self, ui: Value) -> Self {
+        self.ui = Some(ui);
+        self
+    }
+
+    /// What the service tells its dashboard about the tool; see [`Tool::extra`].
+    pub fn extra(mut self, extra: Value) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// See [`ToolSpec::summary`].
+    pub fn summary(
+        mut self,
+        target: &'static [&'static str],
+        content: &'static [&'static str],
+    ) -> Self {
+        self.summary = Summary { target, content };
+        self
+    }
+
+    /// See [`ToolSpec::retry_safe`].
+    pub fn retry_safe(mut self, safe: bool) -> Self {
+        self.retries = Some(safe);
+        self
+    }
+
+    /// Finishes the tool with `run`, which gets the user's account, the
+    /// request and the session's scope.
+    pub fn run<F, Fut, T>(self, run: F) -> Tool<S>
+    where
+        F: Fn(S::Account, RawRequest, S::Scope) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, S::Error>> + Send + 'static,
+        T: IntoOutput,
+    {
+        let Self {
+            definition,
+            effect,
+            targets,
+            group,
+            ui,
+            extra,
+            summary,
+            retries,
+        } = self;
+        let run: RawRun<S> = Arc::new(move |account, request, scope| {
+            let future = run(account, request, scope);
+            Box::pin(async move { Ok(future.await?.into_output()) })
+        });
+        let shared = Arc::new(definition.clone());
+        let title = definition
+            .title
+            .clone()
+            .or_else(|| definition.annotations.as_ref()?.title.clone())
+            .map_or_else(|| definition.name.clone(), Cow::Owned);
+        Tool::assemble(Parts {
+            name: definition.name.clone(),
+            title,
+            description: definition.description.clone().unwrap_or_default(),
+            effect,
+            group,
+            ui,
+            extra,
+            retries: retries.unwrap_or(effect != Effect::Additive),
+            definition,
+            action: Action::Service(Box::new(move |args| {
+                let Value::Object(arguments) = args else {
+                    return Err(serde::de::Error::custom("arguments must be a JSON object"));
+                };
+                Ok(Box::new(RawCall {
+                    request: RawRequest {
+                        tool: shared.clone(),
+                        arguments: arguments.clone(),
+                    },
+                    targets: targets.clone(),
+                    run: run.clone(),
+                    summary,
+                }))
+            })),
+        })
+    }
+}
+
+struct RawCall<S: Service> {
+    request: RawRequest,
+    targets: RawTargets<S>,
+    run: RawRun<S>,
+    summary: Summary,
+}
+
+impl<S: Service> Call<S> for RawCall<S> {
+    fn target(&self) -> S::Target {
+        (self.targets)(&self.request.tool, &self.request.arguments)
+    }
+
+    fn log_arguments(&self) -> Value {
+        Value::Object(self.request.arguments.clone())
+    }
+
+    fn stored_arguments(&self) -> Value {
+        self.log_arguments()
+    }
+
+    fn edited(&self, patch: &JsonObject) -> Result<Box<dyn Call<S>>, String> {
+        let mut request = self.request.clone();
+        request.arguments.extend(patch.clone());
+        Ok(Box::new(Self {
+            request,
+            targets: self.targets.clone(),
+            run: self.run.clone(),
+            summary: self.summary,
+        }))
+    }
+
+    fn summary(&self) -> Option<String> {
+        self.summary.line(&self.log_arguments())
+    }
+
+    fn run(
+        self: Box<Self>,
+        account: S::Account,
+        scope: S::Scope,
+    ) -> BoxFuture<'static, Result<Output, S::Error>> {
+        (self.run)(account, self.request, scope)
     }
 }
 
@@ -507,37 +832,93 @@ fn discard_outbox<S: Service>() -> Tool<S> {
     )
 }
 
+/// Why a set of tools cannot be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryError {
+    /// Two tools have this name.
+    Duplicate(String),
+    /// A tool has the name of a built-in tool.
+    Reserved(String),
+}
+
+impl fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Duplicate(name) => write!(f, "duplicate tool name {name}"),
+            Self::Reserved(name) => write!(f, "{name} is a built-in tool name"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// How the tools changed when they were replaced, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ToolsDiff {
+    pub added: Vec<String>,
+    /// Tools whose definition or dashboard hints changed.
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl ToolsDiff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.removed.is_empty()
+    }
+}
+
 /// Every tool of a service, in order, built-in tools last.
 pub struct Registry<S: Service> {
-    tools: Vec<Tool<S>>,
+    tools: Vec<Arc<Tool<S>>>,
+    index: HashMap<Text, usize>,
 }
 
 impl<S: Service> Registry<S> {
     /// The service's tools, plus the outbox tools if `outbox`. Panics on
-    /// duplicate names, which is a bug in the service.
-    pub fn new(mut tools: Vec<Tool<S>>, outbox: bool) -> Self {
+    /// duplicate names, which is a bug in the service; see [`Self::try_new`]
+    /// for tools defined by data.
+    pub fn new(tools: Vec<Tool<S>>, outbox: bool) -> Self {
+        Self::try_new(tools, outbox).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// The service's tools, plus the outbox tools if `outbox`, unless two
+    /// share a name or one has a built-in tool's.
+    pub fn try_new(mut tools: Vec<Tool<S>>, outbox: bool) -> Result<Self, RegistryError> {
         let mut names = HashSet::new();
         for tool in &tools {
-            assert!(
-                ![CHECK_OUTBOX, DISCARD_OUTBOX].contains(&tool.name),
-                "{} is a built-in tool name",
-                tool.name
-            );
-            assert!(names.insert(tool.name), "duplicate tool name {}", tool.name);
+            if [CHECK_OUTBOX, DISCARD_OUTBOX].contains(&tool.name.as_ref()) {
+                return Err(RegistryError::Reserved(tool.name.to_string()));
+            }
+            if !names.insert(tool.name.clone()) {
+                return Err(RegistryError::Duplicate(tool.name.to_string()));
+            }
         }
         if outbox {
             tools.push(check_outbox());
             tools.push(discard_outbox());
         }
-        Self { tools }
+        let index = tools
+            .iter()
+            .enumerate()
+            .map(|(at, tool)| (tool.name.clone(), at))
+            .collect();
+        Ok(Self {
+            tools: tools.into_iter().map(Arc::new).collect(),
+            index,
+        })
     }
 
     pub fn find(&self, name: &str) -> Option<&Tool<S>> {
-        self.tools.iter().find(|tool| tool.name == name)
+        self.get(name).map(Arc::as_ref)
+    }
+
+    /// The tool `name`, to keep beyond this registry's lifetime.
+    pub fn get(&self, name: &str) -> Option<&Arc<Tool<S>>> {
+        self.index.get(name).map(|&at| &self.tools[at])
     }
 
     pub fn all(&self) -> impl Iterator<Item = &Tool<S>> {
-        self.tools.iter()
+        self.tools.iter().map(Arc::as_ref)
     }
 
     /// The service's tools, which the user can allow or not per session.
@@ -551,9 +932,128 @@ impl<S: Service> Registry<S> {
         tool: &Tool<S>,
         args: &Value,
     ) -> Option<serde_json::Result<Box<dyn Call<S>>>> {
-        match &tool.action {
+        tool.parse(args)
+    }
+
+    /// How the service's tools changed from `self` to `next`.
+    pub fn diff(&self, next: &Self) -> ToolsDiff {
+        let mut diff = ToolsDiff::default();
+        for tool in next.configurable() {
+            match self.find(&tool.name) {
+                None => diff.added.push(tool.name.to_string()),
+                Some(old) if !old.same_as(tool) => diff.changed.push(tool.name.to_string()),
+                Some(_) => {}
+            }
+        }
+        for tool in self.configurable() {
+            if next.find(&tool.name).is_none() {
+                diff.removed.push(tool.name.to_string());
+            }
+        }
+        diff
+    }
+}
+
+impl<S: Service> Tool<S> {
+    /// Parses `args` into a request; `None` for the built-in tools.
+    pub(crate) fn parse(&self, args: &Value) -> Option<serde_json::Result<Box<dyn Call<S>>>> {
+        match &self.action {
             Action::Service(parse) => Some(parse(args)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::ToolAnnotations;
+
+    use super::*;
+    use crate::testing::{TestService, raw_tool, test_tools};
+
+    #[test]
+    fn effects_follow_annotations_with_mcp_defaults() {
+        let effect = |annotations: ToolAnnotations| Effect::from_annotations(Some(&annotations));
+        assert_eq!(Effect::from_annotations(None), Effect::Destructive);
+        assert_eq!(effect(ToolAnnotations::new()), Effect::Destructive);
+        assert_eq!(effect(ToolAnnotations::new().read_only(true)), Effect::Read);
+        // A read-only tool's other hints mean nothing.
+        assert_eq!(
+            effect(ToolAnnotations::new().read_only(true).destructive(true)),
+            Effect::Read
+        );
+        assert_eq!(
+            effect(ToolAnnotations::new().read_only(false)),
+            Effect::Destructive
+        );
+        assert_eq!(
+            effect(ToolAnnotations::new().destructive(false)),
+            Effect::Additive
+        );
+        assert_eq!(
+            effect(ToolAnnotations::new().destructive(false).idempotent(true)),
+            Effect::Idempotent
+        );
+        assert_eq!(
+            effect(ToolAnnotations::new().destructive(true).idempotent(false)),
+            Effect::Destructive
+        );
+    }
+
+    #[test]
+    fn registries_refuse_clashing_names_and_diff_by_definition() {
+        let tools = |raw: Vec<Tool<TestService>>| {
+            let mut tools = test_tools();
+            tools.extend(raw);
+            tools
+        };
+        let clash = tools(vec![raw_tool("get_note", None)]);
+        assert_eq!(
+            Registry::try_new(clash, true).err(),
+            Some(RegistryError::Duplicate("get_note".into()))
+        );
+        let reserved = tools(vec![raw_tool("discard_outbox", None)]);
+        assert_eq!(
+            Registry::try_new(reserved, false).err(),
+            Some(RegistryError::Reserved("discard_outbox".into()))
+        );
+
+        let before =
+            Registry::try_new(tools(vec![raw_tool("a", None), raw_tool("b", None)]), true).unwrap();
+        let read_only = ToolAnnotations::new().read_only(true);
+        let after = Registry::try_new(
+            tools(vec![raw_tool("a", Some(read_only)), raw_tool("c", None)]),
+            true,
+        )
+        .unwrap();
+        let diff = before.diff(&after);
+        assert_eq!(diff.added, ["c"]);
+        assert_eq!(diff.changed, ["a"]);
+        assert_eq!(diff.removed, ["b"]);
+        assert!(before.diff(&before).is_empty());
+        // The same definition hashes the same, so it is no change.
+        let again =
+            Registry::try_new(tools(vec![raw_tool("a", None), raw_tool("b", None)]), true).unwrap();
+        assert!(before.diff(&again).is_empty());
+        assert!(after.find("a").unwrap().kind == Kind::Read);
+        assert!(after.get("c").is_some() && after.get("check_outbox").is_some());
+    }
+
+    #[test]
+    fn raw_requests_edit_by_merging() {
+        let tool = raw_tool("upstream_purge", None);
+        let call = tool
+            .parse(&serde_json::json!({ "folder": "work", "fail": false }))
+            .unwrap()
+            .unwrap();
+        let patch = serde_json::json!({ "fail": true });
+        let edited = call.edited(patch.as_object().unwrap()).unwrap();
+        assert_eq!(
+            edited.stored_arguments(),
+            serde_json::json!({ "folder": "work", "fail": true })
+        );
+        assert!(tool.parse(&serde_json::json!([1])).unwrap().is_err());
+        assert_eq!(tool.title, "upstream_purge");
+        assert!(tool.retry_safe());
     }
 }

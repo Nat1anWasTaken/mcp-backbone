@@ -24,8 +24,14 @@ pub mod web;
 pub use app::{App, router, start_background};
 pub use config::Config;
 pub use error::{AppError, AppResult};
-pub use mcp::{Effect, NoArgs, Output, Stop, Targets, Tool};
-pub use service::{Access, Failure, Info, Linked, NoScope, Refusal, Scope, Service};
+pub use mcp::{
+    Decision, Definition, Denial, Effect, NoArgs, Output, RawRequest, Stop, Targets, Tool,
+};
+pub use service::{
+    Access, AccountRequest, CallContext, Failure, Info, Linked, ListContext, Listed, NoScope,
+    Refusal, Scope, Service,
+};
+pub use sessions::{KindDefaults, ToolAction, ToolClass, ToolPolicy};
 pub use state::{AppState, Core};
 pub use upstream::CallError;
 

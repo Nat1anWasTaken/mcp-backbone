@@ -103,20 +103,22 @@ impl<S: Service> App<S> {
         let info = self.service.info();
         #[allow(unused_mut)]
         let mut core = Core::new(config, info, db, features);
+        core.default_tool_policy = self.service.default_tool_policy().map(Arc::new);
         #[cfg(feature = "push")]
         if features.push {
             core.push = Some(crate::push::Push::load(&core.db, &core.config).await?);
         }
-        let registry = Registry::new(self.service.tools(), features.outbox);
         self.service
             .start(&core)
             .await
             .context("starting the service")?;
-        Ok(AppState {
-            core,
-            service: Arc::new(self.service),
-            registry: Arc::new(registry),
-        })
+        let tools = self
+            .service
+            .catalog(&core)
+            .await
+            .context("listing the service's tools")?;
+        let registry = Registry::try_new(tools, features.outbox)?;
+        Ok(AppState::new(core, Arc::new(self.service), registry))
     }
 
     /// Reads the configuration from the environment (and `.env`), connects,

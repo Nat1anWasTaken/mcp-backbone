@@ -10,8 +10,13 @@
 //! Renewals of one user's credential must not run at once (a rotating
 //! refresh token works only once): hold [`LinkStore::lock`] while renewing,
 //! and reload the link under it.
+//!
+//! A service that links several upstream accounts per user (e.g. one per
+//! workspace) keeps each under its own key: [`LinkStore::keyed`] gives a
+//! store for one key, with the same methods. [`LinkStore::new`] works with
+//! key `""`, a user's only link.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -62,6 +67,8 @@ pub struct NewLink<'a> {
 #[derive(Debug, FromRow)]
 pub struct LinkRecord {
     pub user_id: Uuid,
+    /// Which of the user's links it is; `""` for a service's only link.
+    pub key: String,
     pub status: LinkState,
     pub token_hash: String,
     pub expires_at: Option<DateTime<Utc>>,
@@ -83,7 +90,7 @@ impl LinkRecord {
             .with_context(|| format!("the link has no {name}"))?;
         let plain = sealed::open(
             &core.config.encryption_key,
-            self.user_id.as_bytes(),
+            &associated_data(self.user_id, &self.key),
             sealed_value,
         )
         .with_context(|| format!("unsealing the link's {name}"))?;
@@ -111,20 +118,73 @@ pub struct LinkStatus {
     pub updated_at: DateTime<Utc>,
 }
 
-/// The `links` tables, for one server.
+/// One of the user's links as `GET /api/links` reports it.
+#[derive(Debug, Serialize, FromRow)]
+pub struct KeyedLinkStatus {
+    pub key: String,
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub status: LinkStatus,
+}
+
+/// What secrets are sealed with: the user ID for key `""` (as before links
+/// had keys), and the user ID and the key otherwise, so secrets cannot be
+/// moved from one link to another.
+fn associated_data(user_id: Uuid, key: &str) -> Vec<u8> {
+    let mut data = user_id.as_bytes().to_vec();
+    if !key.is_empty() {
+        data.push(0);
+        data.extend_from_slice(key.as_bytes());
+    }
+    data
+}
+
+/// The `links` tables, for one server, working with one key of each user's
+/// links.
 pub struct LinkStore<'a> {
     core: &'a Core,
+    key: Cow<'a, str>,
 }
 
 impl<'a> LinkStore<'a> {
+    /// The store of each user's only link (key `""`).
     pub fn new(core: &'a Core) -> Self {
-        Self { core }
+        Self {
+            core,
+            key: Cow::Borrowed(""),
+        }
+    }
+
+    /// The store of the links with `key`, e.g. a workspace ID, for services
+    /// that link several upstream accounts per user.
+    pub fn keyed(&self, key: impl Into<Cow<'a, str>>) -> LinkStore<'a> {
+        LinkStore {
+            core: self.core,
+            key: key.into(),
+        }
+    }
+
+    /// The key this store works with.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Every link of `user_id`'s, by key.
+    pub async fn list(&self, user_id: Uuid) -> sqlx::Result<Vec<KeyedLinkStatus>> {
+        sqlx::query_as(
+            "SELECT key, status, expires_at, last_ok_at, last_error, metadata, created_at,
+                    updated_at
+             FROM links WHERE user_id = $1 ORDER BY created_at, key",
+        )
+        .bind(user_id)
+        .fetch_all(&self.core.db)
+        .await
     }
 
     fn seal(&self, user_id: Uuid, secret: &str) -> anyhow::Result<Vec<u8>> {
         sealed::seal(
             &self.core.config.encryption_key,
-            user_id.as_bytes(),
+            &associated_data(user_id, &self.key),
             secret.as_bytes(),
         )
     }
@@ -145,9 +205,9 @@ impl<'a> LinkStore<'a> {
     async fn store(&self, user_id: Uuid, link: &NewLink<'_>, keep: bool) -> anyhow::Result<()> {
         let mut tx = self.core.db.begin().await?;
         sqlx::query(
-            "INSERT INTO links (user_id, status, token_hash, expires_at, last_ok_at, metadata)
-             VALUES ($1, 'ok', $2, $3, now(), $4)
-             ON CONFLICT (user_id) DO UPDATE SET
+            "INSERT INTO links (user_id, status, token_hash, expires_at, last_ok_at, metadata, key)
+             VALUES ($1, 'ok', $2, $3, now(), $4, $5)
+             ON CONFLICT (user_id, key) DO UPDATE SET
                  status = 'ok', token_hash = EXCLUDED.token_hash,
                  expires_at = EXCLUDED.expires_at, last_ok_at = now(), last_error = NULL,
                  metadata = EXCLUDED.metadata, updated_at = now()",
@@ -156,22 +216,25 @@ impl<'a> LinkStore<'a> {
         .bind(&link.token_hash)
         .bind(link.expires_at)
         .bind(Json(&link.metadata))
+        .bind(self.key.as_ref())
         .execute(&mut *tx)
         .await?;
         if !keep {
-            sqlx::query("DELETE FROM link_secrets WHERE user_id = $1")
+            sqlx::query("DELETE FROM link_secrets WHERE user_id = $1 AND key = $2")
                 .bind(user_id)
+                .bind(self.key.as_ref())
                 .execute(&mut *tx)
                 .await?;
         }
         for (name, secret) in link.secrets {
             sqlx::query(
-                "INSERT INTO link_secrets (user_id, name, sealed) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, name) DO UPDATE SET sealed = EXCLUDED.sealed",
+                "INSERT INTO link_secrets (user_id, key, name, sealed) VALUES ($1, $4, $2, $3)
+                 ON CONFLICT (user_id, key, name) DO UPDATE SET sealed = EXCLUDED.sealed",
             )
             .bind(user_id)
             .bind(name)
             .bind(self.seal(user_id, secret)?)
+            .bind(self.key.as_ref())
             .execute(&mut *tx)
             .await?;
         }
@@ -192,13 +255,14 @@ impl<'a> LinkStore<'a> {
         let updated = sqlx::query(
             "UPDATE links SET status = 'ok', token_hash = $3, expires_at = $4,
                  last_error = NULL, metadata = metadata || $5, updated_at = now()
-             WHERE user_id = $1 AND token_hash = $2",
+             WHERE user_id = $1 AND token_hash = $2 AND key = $6",
         )
         .bind(user_id)
         .bind(old_hash)
         .bind(&link.token_hash)
         .bind(link.expires_at)
         .bind(Json(&link.metadata))
+        .bind(self.key.as_ref())
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -208,12 +272,13 @@ impl<'a> LinkStore<'a> {
         }
         for (name, secret) in link.secrets {
             sqlx::query(
-                "INSERT INTO link_secrets (user_id, name, sealed) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, name) DO UPDATE SET sealed = EXCLUDED.sealed",
+                "INSERT INTO link_secrets (user_id, key, name, sealed) VALUES ($1, $4, $2, $3)
+                 ON CONFLICT (user_id, key, name) DO UPDATE SET sealed = EXCLUDED.sealed",
             )
             .bind(user_id)
             .bind(name)
             .bind(self.seal(user_id, secret)?)
+            .bind(self.key.as_ref())
             .execute(&mut *tx)
             .await?;
         }
@@ -229,19 +294,21 @@ impl<'a> LinkStore<'a> {
             .execute(&mut *tx)
             .await?;
         let record: Option<LinkRecord> = sqlx::query_as(
-            "SELECT user_id, status, token_hash, expires_at, last_ok_at, last_error, metadata,
-                    created_at, updated_at
-             FROM links WHERE user_id = $1",
+            "SELECT user_id, key, status, token_hash, expires_at, last_ok_at, last_error,
+                    metadata, created_at, updated_at
+             FROM links WHERE user_id = $1 AND key = $2",
         )
         .bind(user_id)
+        .bind(self.key.as_ref())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(mut record) = record else {
             return Ok(None);
         };
         let secrets: Vec<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT name, sealed FROM link_secrets WHERE user_id = $1")
+            sqlx::query_as("SELECT name, sealed FROM link_secrets WHERE user_id = $1 AND key = $2")
                 .bind(user_id)
+                .bind(self.key.as_ref())
                 .fetch_all(&mut *tx)
                 .await?;
         tx.commit().await?;
@@ -255,16 +322,20 @@ impl<'a> LinkStore<'a> {
     /// and if it no longer holds the stale credential another call renewed
     /// it already. The lock is per process, so it assumes one server
     /// instance per database.
+    ///
+    /// A keyed store's lock is the link's own (see [`Core::link_lock`]), so
+    /// one user's links renew independently.
     pub async fn lock(&self, user_id: Uuid) -> OwnedMutexGuard<()> {
-        self.core.user_lock(user_id).lock_owned().await
+        self.core.link_lock(user_id, &self.key).lock_owned().await
     }
 
     pub async fn status(&self, user_id: Uuid) -> sqlx::Result<Option<LinkStatus>> {
         sqlx::query_as(
             "SELECT status, expires_at, last_ok_at, last_error, metadata, created_at, updated_at
-             FROM links WHERE user_id = $1",
+             FROM links WHERE user_id = $1 AND key = $2",
         )
         .bind(user_id)
+        .bind(self.key.as_ref())
         .fetch_optional(&self.core.db)
         .await
     }
@@ -280,12 +351,13 @@ impl<'a> LinkStore<'a> {
     ) -> sqlx::Result<bool> {
         let result = sqlx::query(
             "UPDATE links SET status = $3, last_error = COALESCE($4, last_error), updated_at = now()
-             WHERE user_id = $1 AND token_hash = $2",
+             WHERE user_id = $1 AND token_hash = $2 AND key = $5",
         )
         .bind(user_id)
         .bind(token_hash)
         .bind(status)
         .bind(last_error)
+        .bind(self.key.as_ref())
         .execute(&self.core.db)
         .await?;
         Ok(result.rows_affected() == 1)
@@ -299,7 +371,7 @@ impl<'a> LinkStore<'a> {
             "UPDATE links SET last_ok_at = now(), status = 'ok',
                  last_error = CASE WHEN status = 'needs_relink' THEN NULL ELSE last_error END,
                  updated_at = CASE WHEN status = 'needs_relink' THEN now() ELSE updated_at END
-             WHERE user_id = $1 AND token_hash = $2
+             WHERE user_id = $1 AND token_hash = $2 AND key = $4
                AND (status = 'needs_relink'
                     OR (status = 'ok' AND (last_ok_at IS NULL
                                            OR last_ok_at < now() - make_interval(secs => $3))))",
@@ -307,6 +379,7 @@ impl<'a> LinkStore<'a> {
         .bind(user_id)
         .bind(token_hash)
         .bind(OK_THROTTLE_SECS)
+        .bind(self.key.as_ref())
         .execute(&self.core.db)
         .await?;
         Ok(())
@@ -326,8 +399,9 @@ impl<'a> LinkStore<'a> {
 
     /// Removes the link and its secrets.
     pub async fn delete(&self, user_id: Uuid) -> sqlx::Result<bool> {
-        let result = sqlx::query("DELETE FROM links WHERE user_id = $1")
+        let result = sqlx::query("DELETE FROM links WHERE user_id = $1 AND key = $2")
             .bind(user_id)
+            .bind(self.key.as_ref())
             .execute(&self.core.db)
             .await?;
         Ok(result.rows_affected() == 1)
@@ -474,6 +548,108 @@ mod tests {
             assert_eq!(record.token_hash, token_hash(&token));
         }
         renewer.await.unwrap();
+    }
+
+    #[sqlx::test(migrator = "crate::migrate::CORE")]
+    async fn users_can_keep_several_links_apart(db: PgPool) {
+        let state = testing::state(db);
+        let store = LinkStore::new(&state);
+        let user_id = user(&state).await;
+        let work = store.keyed("work");
+        let home = store.keyed("home");
+        work.put(
+            user_id,
+            &link(&[("access_token", "w1")], json!({ "name": "Work" })),
+        )
+        .await
+        .unwrap();
+        home.put(user_id, &link(&[("access_token", "h1")], json!({})))
+            .await
+            .unwrap();
+        store
+            .put(user_id, &link(&[("access_token", "only")], json!({})))
+            .await
+            .unwrap();
+
+        let record = work.load(user_id).await.unwrap().unwrap();
+        assert_eq!(record.key, "work");
+        assert_eq!(record.secret(&state, "access_token").unwrap(), "w1");
+        assert_eq!(
+            store
+                .load(user_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .secret(&state, "access_token")
+                .unwrap(),
+            "only"
+        );
+
+        // Health is per link.
+        assert!(
+            work.mark_invalid(user_id, &token_hash("w1"), "no")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !home
+                .mark_invalid(user_id, &token_hash("w1"), "no")
+                .await
+                .unwrap()
+        );
+        let links = store.list(user_id).await.unwrap();
+        let states: Vec<_> = links
+            .iter()
+            .map(|link| (link.key.as_str(), link.status.status))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("work", LinkState::NeedsRelink),
+                ("home", LinkState::Ok),
+                ("", LinkState::Ok)
+            ]
+        );
+
+        // A secret moved to another link no longer opens.
+        sqlx::query(
+            "UPDATE link_secrets SET sealed = (SELECT sealed FROM link_secrets
+                                               WHERE user_id = $1 AND key = 'work')
+             WHERE user_id = $1 AND key = 'home'",
+        )
+        .bind(user_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let moved = home.load(user_id).await.unwrap().unwrap();
+        assert!(moved.secret(&state, "access_token").is_err());
+
+        // Each link renews and goes on its own.
+        let renewed = link(&[("access_token", "w2")], json!({}));
+        assert!(
+            !home
+                .replace(user_id, &token_hash("w1"), &renewed)
+                .await
+                .unwrap()
+        );
+        assert!(
+            work.replace(user_id, &token_hash("w1"), &renewed)
+                .await
+                .unwrap()
+        );
+        assert!(home.delete(user_id).await.unwrap());
+        let keys: Vec<_> = store
+            .list(user_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|l| l.key)
+            .collect();
+        assert_eq!(keys, ["work", ""]);
+        let held = work.lock(user_id).await;
+        let other = tokio::time::timeout(Duration::from_millis(50), store.lock(user_id)).await;
+        assert!(other.is_ok(), "another link's lock is free");
+        drop(held);
     }
 
     #[sqlx::test(migrator = "crate::migrate::CORE")]

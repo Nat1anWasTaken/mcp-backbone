@@ -142,6 +142,55 @@ types implement [`Targets`] (method `targets`); [`Service::check_target`] decide
 things up upstream first. Tools that list things can get the scope with
 [`ToolSpec::run_scoped`](mcp::ToolSpec::run_scoped) to filter what they return.
 
+### Tool actions
+
+A session's tool policy ([`ToolPolicy`]) gives each tool an action
+([`ToolAction`]): `allow` runs its calls, `outbox` queues them for the
+user's approval, and `deny` hides the tool and refuses its calls. The policy
+sets an action for each class of tool ([`ToolClass`]: read, write,
+destructive), and the user may set a different one for single tools. Tools
+the policy doesn't name, including tools the service adds later, get their
+class's action. Sessions without a policy keep `allowed_tools` and
+`use_outbox`. `read_only` and `enabled` cap every policy.
+[`Service::default_tool_policy`] sets the policy for new sessions.
+
+[`Service::decide`] has the last word on each call, given what the
+session's permissions decided and what the call acts on. It may run, queue
+or deny the call, but it can't lift `read_only` or a disabled session.
+[`Service::list_tools`] shapes what `tools/list` serves each session. It
+may, for example, add the accounts the session may act on to a tool's
+schema.
+
+### Tools defined by data
+
+A service whose tools are only known at run time, such as a bridge to
+another MCP server, builds them with [`Tool::raw`] from an MCP definition,
+served as it is. [`Effect::from_annotations`] reads the tool's effect from
+its annotations, and treats a tool without annotations as destructive. A
+raw tool's `run` gets the arguments as JSON and may return a whole result
+with [`Output::Result`]; an `isError` result is logged as an error.
+
+[`Service::catalog`] lists the tools when the server starts.
+[`AppState::replace_tools`] (or [`AppState::reload_tools`]) swaps them while
+it runs. Requests under way finish with the tools they started with, and
+MCP clients see the change the next time they list tools. A call waiting in
+the outbox keeps a snapshot of its tool. If the tool's definition changes,
+the user must approve the call again after reviewing it
+(`acknowledge_changes`). If the tool is removed, the call can only be
+discarded.
+
+### Several links per user
+
+A service that links several upstream accounts per user, such as one per
+workspace, keeps each under its own key with
+[`links::LinkStore::keyed`]. Each keyed link has its own secrets, health
+and renewal lock. [`Service::account_for`] picks the account for each call
+from what the call acts on, and returns it with [`Linked::keyed`], so the
+pipeline records health and renews ([`Service::refresh_link`]) that link
+alone. [`AppState::call_for`] does the same for dashboard endpoints.
+`GET /api/links` lists the user's links, and `DELETE /api/links/{key}`
+disconnects one through [`Service::unlink`].
+
 ## Configuration
 
 | Variable | |

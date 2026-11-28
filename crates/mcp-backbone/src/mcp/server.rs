@@ -8,7 +8,11 @@ use rmcp::{
 };
 
 use super::{pipeline, policy};
-use crate::{oauth::AgentPrincipal, service::Service, state::AppState};
+use crate::{
+    oauth::AgentPrincipal,
+    service::{ListContext, Listed, Service},
+    state::AppState,
+};
 
 /// Added to the service's instructions when the outbox is enabled.
 pub const OUTBOX_INSTRUCTIONS: &str = "\
@@ -63,15 +67,38 @@ impl<S: Service> ServerHandler for Server<S> {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let session = pipeline::load_session(&self.state, principal(&context)?).await?;
-        let name = self.state.info.name;
-        let listed = self
-            .state
-            .registry
-            .all()
-            .filter(|tool| policy::check_tool(&session, tool, name).is_ok())
-            .map(|tool| tool.definition())
+        let principal = principal(&context)?;
+        let session = pipeline::load_session(&self.state, principal).await?;
+        let state = &self.state;
+        let registry = state.tools();
+        let decide =
+            |tool| policy::default_decision(state.features, &session, tool, state.info.name);
+        let tools = registry
+            .configurable()
+            .map(|tool| Listed {
+                tool,
+                decision: decide(tool),
+            })
             .collect();
+        let cx = ListContext {
+            user_id: principal.user_id,
+            session_id: principal.session_id,
+            permissions: &session,
+        };
+        let mut listed = state
+            .service
+            .list_tools(&state.core, &cx, tools)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = ?err, "listing a session's tools");
+                ErrorData::internal_error("internal error", None)
+            })?;
+        listed.extend(
+            registry
+                .all()
+                .filter(|tool| tool.is_builtin() && !decide(tool).is_denied())
+                .map(|tool| tool.definition()),
+        );
         Ok(ListToolsResult::with_all_items(listed))
     }
 
@@ -88,7 +115,7 @@ impl<S: Service> ServerHandler for Server<S> {
     }
 
     fn get_tool(&self, name: &str) -> Option<Definition> {
-        self.state.registry.find(name).map(|tool| tool.definition())
+        self.state.tools().find(name).map(|tool| tool.definition())
     }
 }
 

@@ -9,7 +9,7 @@ pub async fn list<S: Service>(
     _: CurrentUser,
 ) -> AppResult<Json<Vec<Value>>> {
     let tools = state
-        .registry
+        .tools()
         .configurable()
         .map(serde_json::to_value)
         .collect::<Result<_, _>>()

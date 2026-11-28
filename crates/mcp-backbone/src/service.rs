@@ -4,12 +4,14 @@
 use std::{fmt, future::Future};
 
 use axum::Router;
+use futures::future::Either;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    mcp::{Stop, Tool},
+    mcp::{Decision, Definition, Stop, Tool},
+    sessions::{Permissions, ToolPolicy},
     state::{AppState, Core},
 };
 
@@ -51,11 +53,17 @@ impl Info {
 
 /// An upstream account handle and the hash of the credential it acts with,
 /// so a failure seen with a stale credential cannot condemn a fresher one.
+#[non_exhaustive]
 pub struct Linked<A> {
     pub account: A,
     /// The hash of the credential in the [`links`](crate::links) store, or
     /// `None` for services that keep their link elsewhere.
     pub token_hash: Option<String>,
+    /// Which of the user's links the credential is, for services that link
+    /// several upstream accounts per user (see
+    /// [`LinkStore::keyed`](crate::links::LinkStore::keyed)); `None` for
+    /// the user's only link.
+    pub link: Option<String>,
 }
 
 impl<A> Linked<A> {
@@ -63,6 +71,81 @@ impl<A> Linked<A> {
         Self {
             account,
             token_hash: token_hash.into(),
+            link: None,
+        }
+    }
+
+    /// An account acting with the user's link `key`.
+    pub fn keyed(
+        account: A,
+        key: impl Into<String>,
+        token_hash: impl Into<Option<String>>,
+    ) -> Self {
+        Self {
+            account,
+            token_hash: token_hash.into(),
+            link: Some(key.into()),
+        }
+    }
+}
+
+/// The call a service hook is asked about.
+#[non_exhaustive]
+pub struct CallContext<'a, S: Service> {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    /// The session's permissions, read as the call came in (or as the user
+    /// approved it).
+    pub permissions: &'a Permissions<S::Scope>,
+    pub tool: &'a Tool<S>,
+    /// Whether the call is one the user approved in their outbox, which
+    /// now runs.
+    pub approving: bool,
+}
+
+/// The `tools/list` request a service hook is asked about.
+#[non_exhaustive]
+pub struct ListContext<'a, S: Service> {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+    pub permissions: &'a Permissions<S::Scope>,
+}
+
+/// A service tool and what the session's permissions decide for its calls.
+pub struct Listed<'a, S: Service> {
+    pub tool: &'a Tool<S>,
+    pub decision: Decision,
+}
+
+/// What an account is wanted for.
+#[non_exhaustive]
+pub struct AccountRequest<'a, S: Service> {
+    pub user_id: Uuid,
+    /// The agent session calling a tool; `None` for the dashboard.
+    pub session_id: Option<Uuid>,
+    /// The tool being called.
+    pub tool: Option<&'a str>,
+    /// What the call acts on, e.g. to pick which of the user's linked
+    /// accounts to act with.
+    pub target: Option<&'a S::Target>,
+}
+
+impl<'a, S: Service> AccountRequest<'a, S> {
+    /// The account for `user_id`, with nothing else known.
+    pub fn user(user_id: Uuid) -> Self {
+        Self {
+            user_id,
+            session_id: None,
+            tool: None,
+            target: None,
+        }
+    }
+
+    /// The account for `user_id` to act on `target`.
+    pub fn target(user_id: Uuid, target: &'a S::Target) -> Self {
+        Self {
+            target: Some(target),
+            ..Self::user(user_id)
         }
     }
 }
@@ -141,19 +224,51 @@ pub trait Service: Sized + Send + Sync + 'static {
     type Scope: Scope;
     /// What a request acts on, checked against the scope; `()` when there
     /// is no scope.
-    type Target: Send + 'static;
+    type Target: Send + Sync + 'static;
 
     fn info(&self) -> &'static Info;
 
     /// Every tool, in the order clients and the dashboard list them.
-    fn tools(&self) -> Vec<Tool<Self>>;
+    ///
+    /// Services whose tools are only known at run time, such as a bridge to
+    /// another MCP server, implement [`Self::catalog`] instead.
+    fn tools(&self) -> Vec<Tool<Self>> {
+        Vec::new()
+    }
 
-    /// The user's upstream account, for one tool call.
+    /// The tools to serve, listed when the server starts (after
+    /// [`Self::start`]) and whenever [`AppState::reload_tools`] is called;
+    /// [`AppState::replace_tools`] serves a list the service already has.
+    /// Defaults to [`Self::tools`]. Failing when the server starts stops it
+    /// from starting.
+    fn catalog(&self, core: &Core) -> impl Future<Output = anyhow::Result<Vec<Tool<Self>>>> + Send {
+        let _ = core;
+        let tools = self.tools();
+        async move { Ok(tools) }
+    }
+
+    /// The user's upstream account, for one tool call. Services that pick
+    /// among several accounts per call implement [`Self::account_for`]
+    /// instead; by default no account is linked.
     fn account(
         &self,
         core: &Core,
         user_id: Uuid,
-    ) -> impl Future<Output = anyhow::Result<Access<Self::Account>>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Access<Self::Account>>> + Send {
+        let _ = (core, user_id);
+        async { Ok(Access::NotLinked) }
+    }
+
+    /// The account to act with for `request`: a tool call (with what it
+    /// acts on) or a dashboard request through
+    /// [`AppState::call_for`]. Defaults to [`Self::account`].
+    fn account_for(
+        &self,
+        core: &Core,
+        request: AccountRequest<'_, Self>,
+    ) -> impl Future<Output = anyhow::Result<Access<Self::Account>>> + Send {
+        self.account(core, request.user_id)
+    }
 
     /// After the upstream service rejected the credential hashed
     /// `stale_hash`: a fresh account, if the credential could be renewed.
@@ -182,6 +297,20 @@ pub trait Service: Sized + Send + Sync + 'static {
         async { Ok(None) }
     }
 
+    /// Like [`Self::refresh`], for the user's link `link` (see
+    /// [`Linked::link`]). Defaults to [`Self::refresh`], for services with
+    /// one link per user.
+    fn refresh_link(
+        &self,
+        core: &Core,
+        user_id: Uuid,
+        link: Option<&str>,
+        stale_hash: Option<&str>,
+    ) -> impl Future<Output = anyhow::Result<Option<Linked<Self::Account>>>> + Send {
+        let _ = link;
+        self.refresh(core, user_id, stale_hash)
+    }
+
     /// Whether [`Self::refresh`] can ever succeed. When true, requests are
     /// kept so they can run again after a refresh.
     fn can_refresh(&self) -> bool {
@@ -205,6 +334,91 @@ pub trait Service: Sized + Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Refusal<Self::Error>>> + Send {
         let _ = (account, scope, target);
         async { Ok(()) }
+    }
+
+    /// Has the last word on what becomes of a call, given what the
+    /// session's permissions decided (`default`), before the call's
+    /// account is loaded. Runs for every call of a service tool (not the
+    /// built-in outbox tools), including calls the user approved in their
+    /// outbox, where `cx.approving` is set and [`Decision::Outbox`] means
+    /// the call runs. Defaults to `default`.
+    ///
+    /// Services can, for example, cap actions per linked account, or send
+    /// calls on some targets to the outbox.
+    fn decide(
+        &self,
+        core: &Core,
+        cx: &CallContext<'_, Self>,
+        target: &Self::Target,
+        default: Decision,
+    ) -> impl Future<Output = Decision> + Send {
+        let _ = (core, cx, target);
+        async move { default }
+    }
+
+    /// The definitions `tools/list` serves the session, given its service
+    /// tools and what its permissions decide for each. The built-in outbox
+    /// tools are listed after them. Defaults to the definitions of the
+    /// tools that are not denied.
+    ///
+    /// A service may change definitions per session, e.g. to list the
+    /// accounts the session may act on in a tool's schema, as long as
+    /// what its tools accept stays what they check: calls are checked
+    /// against the permissions as they are when the call comes in.
+    fn list_tools<'a>(
+        &'a self,
+        core: &'a Core,
+        cx: &'a ListContext<'a, Self>,
+        tools: Vec<Listed<'a, Self>>,
+    ) -> impl Future<Output = anyhow::Result<Vec<Definition>>> + Send + 'a {
+        let _ = (core, cx);
+        async move {
+            Ok(tools
+                .into_iter()
+                .filter(|listed| !listed.decision.is_denied())
+                .map(|listed| listed.tool.definition())
+                .collect())
+        }
+    }
+
+    /// Checks what a call acts on, with the account it will act with,
+    /// before it runs or is queued. Defaults to [`Self::check_target`]
+    /// when the session's scope [is restricted](Scope::is_restricted).
+    fn check_call(
+        &self,
+        cx: &CallContext<'_, Self>,
+        account: &Self::Account,
+        target: Self::Target,
+    ) -> impl Future<Output = Result<(), Refusal<Self::Error>>> + Send {
+        let scope = &cx.permissions.scope.0;
+        match scope.is_restricted() {
+            true => Either::Left(self.check_target(account, scope, target)),
+            false => Either::Right(std::future::ready(Ok(()))),
+        }
+    }
+
+    /// The tool policy of sessions created from now on; `None` leaves new
+    /// sessions on `allowed_tools` and `use_outbox`. The user's choice to
+    /// use the outbox when they connect an agent applies on top: with it,
+    /// classes this policy allows go to the outbox (all but reads); without
+    /// it, classes this policy sends there are allowed.
+    fn default_tool_policy(&self) -> Option<ToolPolicy> {
+        None
+    }
+
+    /// Removes the user's link `key` when they disconnect it in the
+    /// dashboard (`DELETE /api/links/{key}`), e.g. revoking its credential
+    /// upstream first. Returns whether there was such a link. Defaults to
+    /// deleting it from the [`links`](crate::links) store.
+    fn unlink(
+        &self,
+        core: &Core,
+        user_id: Uuid,
+        key: &str,
+    ) -> impl Future<Output = anyhow::Result<bool>> + Send {
+        let store = crate::links::LinkStore::new(core);
+        let key = key.to_owned();
+        async move { Ok(store.keyed(&key).delete(user_id).await?) }
     }
 
     /// The link's state as `/api/me` reports it under `link`.

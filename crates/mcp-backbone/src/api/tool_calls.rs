@@ -67,6 +67,18 @@ pub struct Detail {
     /// The full arguments, which `arguments` may show truncated; null once
     /// the call has left the outbox and so cannot be edited.
     pub(crate) editable_arguments: Option<Value>,
+    /// The tool, as `GET /api/tools` describes it: as it was when the call
+    /// was queued while it is in the outbox, as it is now otherwise; null
+    /// when neither is known.
+    pub(crate) tool_info: Option<Value>,
+    /// The tool's definition changed since the call was made; approving it
+    /// needs `acknowledge_changes`.
+    pub(crate) tool_changed: bool,
+    /// The tool is no longer served, so the call cannot run.
+    pub(crate) tool_removed: bool,
+    /// The tool as it is now, when `tool_changed`, to review the call
+    /// against before approving it.
+    pub(crate) current_tool_info: Option<Value>,
 }
 
 pub async fn show<S: Service>(
@@ -77,13 +89,38 @@ pub async fn show<S: Service>(
     let call = log::find(&state.db, user.id, id)
         .await?
         .ok_or(AppError::NotFound)?;
-    let editable_arguments = match call.status {
-        ToolCallStatus::Queued => outbox::arguments(&state, user.id, id).await?,
+    let queued = call.status == ToolCallStatus::Queued;
+    let editable_arguments = match queued {
+        true => outbox::arguments(&state, user.id, id).await?,
+        false => None,
+    };
+    let registry = state.tools();
+    let current = registry.find(&call.tool).filter(|tool| !tool.is_builtin());
+    let snapshot = match queued {
+        true => outbox::snapshot(&state.db, id).await?,
+        false => None,
+    };
+    let tool_info = match (snapshot, current) {
+        (Some(snapshot), _) => Some(snapshot),
+        (None, Some(tool)) => Some(serde_json::to_value(tool).map_err(anyhow::Error::from)?),
+        (None, None) => None,
+    };
+    let tool_changed = match (current, &call.tool_hash) {
+        (Some(tool), Some(hash)) => tool.hash != *hash,
+        _ => false,
+    };
+    let tool_removed = current.is_none();
+    let current_tool_info = match (tool_changed, current) {
+        (true, Some(tool)) => Some(serde_json::to_value(tool).map_err(anyhow::Error::from)?),
         _ => None,
     };
     Ok(Json(Detail {
         call,
         editable_arguments,
+        tool_info,
+        tool_changed,
+        tool_removed,
+        current_tool_info,
     }))
 }
 
@@ -91,6 +128,10 @@ pub async fn show<S: Service>(
 pub struct Approval {
     /// Arguments the user changed, merged over the agent's.
     arguments: Option<JsonObject>,
+    /// The user reviewed the call against its tool as it is now, which
+    /// changed since the call was queued.
+    #[serde(default)]
+    acknowledge_changes: bool,
 }
 
 pub async fn approve<S: Service>(
@@ -99,9 +140,12 @@ pub async fn approve<S: Service>(
     Path(id): Path<Uuid>,
     body: Option<Json<Approval>>,
 ) -> AppResult<Json<ToolCall>> {
-    let patch = body.and_then(|Json(approval)| approval.arguments);
+    let (patch, acknowledged) = match body {
+        Some(Json(approval)) => (approval.arguments, approval.acknowledge_changes),
+        None => (None, false),
+    };
     Ok(Json(
-        outbox::approve(&state, user.id, id, patch.as_ref()).await?,
+        outbox::approve(&state, user.id, id, patch.as_ref(), acknowledged).await?,
     ))
 }
 

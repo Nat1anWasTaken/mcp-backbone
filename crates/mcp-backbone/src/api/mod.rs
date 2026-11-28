@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod contract;
+mod links;
 #[cfg(feature = "push")]
 mod push;
 mod sessions;
@@ -43,6 +44,9 @@ pub(crate) fn router<S: Service>(state: &AppState<S>) -> Router<AppState<S>> {
                 .patch(sessions::update::<S>)
                 .delete(sessions::revoke),
         )
+        .route("/sessions/{id}/tools", get(sessions::tools::<S>))
+        .route("/links", get(links::list))
+        .route("/links/{key}", axum::routing::delete(links::delete::<S>))
         .route(
             "/oauth/requests/{id}",
             get(consent::show).post(consent::decide),
