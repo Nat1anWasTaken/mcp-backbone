@@ -5,7 +5,7 @@ members = ["crates/mcp-backbone", "examples/notes"]
 exclude = ["templates"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -13,7 +13,7 @@ repository = "https://github.com/Nat1anWasTaken/mcp-backbone"
 authors = ["Nat1anWasTaken"]
 
 [workspace.dependencies]
-mcp-backbone = { path = "crates/mcp-backbone", version = "0.1.0" }
+mcp-backbone = { path = "crates/mcp-backbone", version = "0.1.1" }
 
 aes-gcm = "0.10"
 anyhow = "1"
