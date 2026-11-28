@@ -5,10 +5,13 @@
 import type { SessionPatch } from "./hooks/use-sessions"
 import type {
   AgentSession,
+  KeyedLink,
   LinkState,
   Me,
   Meta,
   OAuthRequest,
+  SessionTool,
+  ToolActionSource,
   ToolCall,
   ToolCallDetail,
   ToolCallPage,
@@ -138,6 +141,16 @@ export const session = {
     ]
   },
   "use_outbox": true,
+  "tool_policy": {
+    "defaults": {
+      "read": "allow",
+      "write": "outbox",
+      "destructive": "deny"
+    },
+    "tools": {
+      "create_note": "allow"
+    }
+  },
   "outbox_ttl_minutes": 60,
   "outbox_count": 1,
   "call_count": 12,
@@ -160,6 +173,7 @@ export const sessionEmpty = {
     ]
   },
   "use_outbox": true,
+  "tool_policy": null,
   "outbox_ttl_minutes": 60,
   "outbox_count": 1,
   "call_count": 12,
@@ -180,12 +194,57 @@ export const sessionPatch = {
       "work"
     ]
   },
+  "tool_policy": {
+    "defaults": {
+      "destructive": "deny",
+      "read": "allow",
+      "write": "outbox"
+    },
+    "tools": {
+      "create_note": "allow"
+    }
+  },
   "use_outbox": true
 } satisfies Required<SessionPatch>
 
 export const sessionPatchAllTools = {
   "allowed_tools": null
 } satisfies SessionPatch
+
+export const sessionTool = {
+  "name": "delete_note",
+  "action": "outbox",
+  "source": "class",
+  "outbox_unavailable": true
+} satisfies SessionTool
+
+export const sessionToolPlain = {
+  "name": "get_note",
+  "action": "allow",
+  "source": "legacy"
+} satisfies SessionTool
+
+export const toolActionSources = [
+  "tool",
+  "class",
+  "legacy",
+  "read_only",
+  "disabled",
+  "builtin"
+] satisfies ToolActionSource[]
+
+export const keyedLink = {
+  "key": "workspace-1",
+  "status": "ok",
+  "expires_at": "2027-01-15T09:00:00Z",
+  "last_ok_at": "2027-01-15T08:01:00Z",
+  "last_error": "token expired",
+  "metadata": {
+    "workspace": "Acme"
+  },
+  "created_at": "2027-01-15T08:00:00Z",
+  "updated_at": "2027-01-15T08:01:00Z"
+} satisfies KeyedLink
 
 export const tool = {
   "name": "delete_note",
@@ -208,7 +267,9 @@ export const tool = {
     "readonly": [
       "id"
     ]
-  }
+  },
+  "retry_safe": true,
+  "hash": "bcda9c5e5903e8d621c0eb537403056adbeff7faeee58a6706e7376863b3ec06"
 } satisfies ToolInfo
 
 export const toolEmpty = {
@@ -220,7 +281,9 @@ export const toolEmpty = {
   "input_schema": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "type": "object"
-  }
+  },
+  "retry_safe": true,
+  "hash": "49244aeb1c43f4231fea65687461770c314c9a83a6623dd15e6c70e8da1720df"
 } satisfies ToolInfo
 
 export const toolKinds = [
@@ -247,7 +310,8 @@ export const toolCall = {
   "duration_ms": 42,
   "created_at": "2027-01-15T08:00:00Z",
   "outbox_expires_at": "2027-01-15T09:00:00Z",
-  "decided_at": "2027-01-15T08:00:30Z"
+  "decided_at": "2027-01-15T08:00:30Z",
+  "tool_hash": "5e1f"
 } satisfies ToolCall
 
 export const toolCallEmpty = {
@@ -265,7 +329,8 @@ export const toolCallEmpty = {
   "duration_ms": null,
   "created_at": "2027-01-15T08:00:00Z",
   "outbox_expires_at": null,
-  "decided_at": null
+  "decided_at": null,
+  "tool_hash": null
 } satisfies ToolCall
 
 export const toolCallDetail = {
@@ -288,8 +353,61 @@ export const toolCallDetail = {
   "created_at": "2027-01-15T08:00:00Z",
   "outbox_expires_at": "2027-01-15T09:00:00Z",
   "decided_at": "2027-01-15T08:00:30Z",
+  "tool_hash": "5e1f",
   "editable_arguments": {
     "text": "hello"
+  },
+  "tool_info": {
+    "description": "Deletes a note.",
+    "destructive": true,
+    "group": "Notes",
+    "hash": "bcda9c5e5903e8d621c0eb537403056adbeff7faeee58a6706e7376863b3ec06",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "kind": "write",
+    "name": "delete_note",
+    "retry_safe": true,
+    "title": "Delete a note",
+    "ui": {
+      "hidden": [
+        "token"
+      ],
+      "multiline": [
+        "text"
+      ],
+      "readonly": [
+        "id"
+      ]
+    }
+  },
+  "tool_changed": true,
+  "tool_removed": false,
+  "current_tool_info": {
+    "description": "Deletes a note.",
+    "destructive": true,
+    "group": "Notes",
+    "hash": "bcda9c5e5903e8d621c0eb537403056adbeff7faeee58a6706e7376863b3ec06",
+    "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object"
+    },
+    "kind": "write",
+    "name": "delete_note",
+    "retry_safe": true,
+    "title": "Delete a note",
+    "ui": {
+      "hidden": [
+        "token"
+      ],
+      "multiline": [
+        "text"
+      ],
+      "readonly": [
+        "id"
+      ]
+    }
   }
 } satisfies ToolCallDetail
 
@@ -309,7 +427,12 @@ export const toolCallDetailEmpty = {
   "created_at": "2027-01-15T08:00:00Z",
   "outbox_expires_at": null,
   "decided_at": null,
-  "editable_arguments": null
+  "tool_hash": null,
+  "editable_arguments": null,
+  "tool_info": null,
+  "tool_changed": false,
+  "tool_removed": true,
+  "current_tool_info": null
 } satisfies ToolCallDetail
 
 export const toolCallPage = {
@@ -333,7 +456,8 @@ export const toolCallPage = {
       "duration_ms": 42,
       "created_at": "2027-01-15T08:00:00Z",
       "outbox_expires_at": "2027-01-15T09:00:00Z",
-      "decided_at": "2027-01-15T08:00:30Z"
+      "decided_at": "2027-01-15T08:00:30Z",
+      "tool_hash": "5e1f"
     },
     {
       "id": "00000000-0000-0000-0000-000000000003",
@@ -350,7 +474,8 @@ export const toolCallPage = {
       "duration_ms": null,
       "created_at": "2027-01-15T08:00:00Z",
       "outbox_expires_at": null,
-      "decided_at": null
+      "decided_at": null,
+      "tool_hash": null
     }
   ],
   "next_before": "2027-01-15T08:00:00Z"
@@ -403,6 +528,9 @@ export type Checks = [
   None<Missing<Meta, typeof meta>>,
   None<Missing<AgentSession, typeof session>>,
   None<Missing<Required<SessionPatch>, typeof sessionPatch>>,
+  None<Missing<SessionTool, typeof sessionTool>>,
+  None<Exclude<ToolActionSource, (typeof toolActionSources)[number]>>,
+  None<Missing<KeyedLink, typeof keyedLink>>,
   None<Missing<ToolInfo, typeof tool>>,
   None<Exclude<ToolKind, (typeof toolKinds)[number]>>,
   None<Missing<ToolCall, typeof toolCall>>,

@@ -50,6 +50,7 @@ function SessionDetailContent() {
 
 function SessionDetail({ session }: { session: AgentSession<unknown> }) {
   const config = useDashboardConfig()
+  const ToolsCard = config.sessionToolsCard ?? SessionToolsCard
   const details = [
     session.client_name ?? session.client_id,
     session.origin,
@@ -65,7 +66,7 @@ function SessionDetail({ session }: { session: AgentSession<unknown> }) {
       />
       <SessionNameForm session={session} />
       <SessionPermissionsCard session={session} />
-      <SessionToolsCard session={session} />
+      {ToolsCard && <ToolsCard session={session as AgentSession<never>} />}
       {config.sessionCards?.map((Card, i) => (
         <Card key={i} session={session as AgentSession<never>} />
       ))}

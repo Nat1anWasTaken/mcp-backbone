@@ -24,11 +24,10 @@ import { Input } from "../../components/ui/input"
 import { Spinner } from "../../components/ui/spinner"
 import { Switch } from "../../components/ui/switch"
 import { useDashboardConfig } from "../../config"
-import { useSignedInMe } from "../../hooks/use-me"
+import { useLinkHealth } from "../../hooks/use-links"
 import { useFeatures } from "../../hooks/use-meta"
 import { useDecideOAuthRequest } from "../../hooks/use-oauth-request"
 import type { OAuthRequest } from "../../lib/api"
-import { linkHealth } from "../../lib/link-health"
 
 type ConsentFormProps = {
   requestId: string
@@ -37,9 +36,8 @@ type ConsentFormProps = {
 
 export function ConsentForm({ requestId, request }: ConsentFormProps) {
   const config = useDashboardConfig()
-  const me = useSignedInMe()
   const features = useFeatures()
-  const health = linkHealth(config, me)
+  const problems = useLinkHealth().filter((health) => !health.ok)
   const decide = useDecideOAuthRequest(requestId)
   const clientName = request.client_name ?? request.origin ?? "An AI agent"
   const existing = request.existing_session
@@ -85,8 +83,8 @@ export function ConsentForm({ requestId, request }: ConsentFormProps) {
         </CardHeader>
         <CardContent className="gap-6 flex flex-col">
           {Intro && <Intro request={request} />}
-          {!health.ok && (
-            <Alert>
+          {problems.map((health, i) => (
+            <Alert key={i}>
               <TriangleAlertIcon />
               <AlertTitle>{health.title}</AlertTitle>
               <AlertDescription>
@@ -95,7 +93,7 @@ export function ConsentForm({ requestId, request }: ConsentFormProps) {
                 {health.description && <> {health.description}</>}
               </AlertDescription>
             </Alert>
-          )}
+          ))}
           <FieldGroup>
             <Field>
               <FieldLabel htmlFor="consent-name">Session name</FieldLabel>

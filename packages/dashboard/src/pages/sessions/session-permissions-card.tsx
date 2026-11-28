@@ -17,6 +17,7 @@ import { useDashboardConfig } from "../../config"
 import { useFeatures } from "../../hooks/use-meta"
 import { useUpdateSession, type SessionPatch } from "../../hooks/use-sessions"
 import type { AgentSession } from "../../lib/api"
+import { usesOutbox } from "../../lib/tool-policy"
 import { OutboxTtlField } from "./outbox-ttl-field"
 
 type PermissionKey = keyof Pick<
@@ -32,10 +33,14 @@ export function SessionPermissionsCard({
   const config = useDashboardConfig()
   const features = useFeatures()
   const update = useUpdateSession(session.id)
+  const policy = session.tool_policy
+  const outboxed = policy ? usesOutbox(policy) : session.use_outbox
   const permissions: {
     key: PermissionKey
     label: string
     description: string
+    /** Set by something else, so the switch only shows it. */
+    fixed?: boolean
   }[] = [
     {
       key: "enabled",
@@ -52,8 +57,10 @@ export function SessionPermissionsCard({
           {
             key: "use_outbox" as const,
             label: "Use the outbox",
-            description:
-              "Write tools go to your outbox, where you approve or discard them.",
+            description: policy
+              ? "The per-tool actions under Tools decide which calls wait in your outbox."
+              : "Write tools go to your outbox, where you approve or discard them.",
+            fixed: policy !== null,
           },
         ]
       : []),
@@ -67,7 +74,7 @@ export function SessionPermissionsCard({
       </CardHeader>
       <CardContent>
         <FieldGroup>
-          {permissions.map(({ key, label, description }) => {
+          {permissions.map(({ key, label, description, fixed }) => {
             const id = `permission-${key}`
             return (
               <Field key={key} orientation="horizontal">
@@ -77,7 +84,8 @@ export function SessionPermissionsCard({
                 </FieldContent>
                 <Switch
                   id={id}
-                  checked={session[key]}
+                  checked={key === "use_outbox" ? outboxed : session[key]}
+                  disabled={fixed}
                   onCheckedChange={(checked) =>
                     update.mutate({ [key]: checked })
                   }
@@ -85,9 +93,7 @@ export function SessionPermissionsCard({
               </Field>
             )
           })}
-          {features.outbox && session.use_outbox && (
-            <OutboxTtlField session={session} />
-          )}
+          {features.outbox && outboxed && <OutboxTtlField session={session} />}
         </FieldGroup>
       </CardContent>
     </Card>

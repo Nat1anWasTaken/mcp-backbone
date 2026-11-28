@@ -12,6 +12,7 @@ import {
   CardTitle,
 } from "../../components/ui/card"
 import { Skeleton } from "../../components/ui/skeleton"
+import { LinkedAccountsCard } from "../../components/linked-accounts-card"
 import { NotificationsCard } from "../../components/notifications-card"
 import { useDashboardConfig } from "../../config"
 import { useFeatures } from "../../hooks/use-meta"
@@ -34,6 +35,7 @@ export function OverviewPage() {
       {config.overviewCards?.map((Card, i) => (
         <Card key={i} />
       ))}
+      {config.links && <LinkedAccountsCard />}
       <div className="gap-4 md:grid-cols-2 grid">
         <CountCard
           title={`Active ${sessionsLabel}`}

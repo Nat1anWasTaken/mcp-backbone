@@ -30,6 +30,13 @@ export type LinkStatus = {
   updated_at: string
 } | null
 
+/** One of the user's links, as `GET /api/links` lists them. */
+export type KeyedLink = NonNullable<LinkStatus> & {
+  /** Which of the user's links it is, e.g. a workspace's ID; `""` for a
+   * service's only link. */
+  key: string
+}
+
 /** `GET /api/me`. `L` is the service's link status. */
 export type Me<L = LinkStatus> = { user: User; link: L }
 
@@ -53,6 +60,9 @@ export type AgentSession<S = unknown> = {
   allowed_tools: string[] | null // null = all tools
   scope: S
   use_outbox: boolean
+  /** An action per tool; when set, `allowed_tools` and `use_outbox` no
+   * longer apply. Null for a session still governed by them. */
+  tool_policy: ToolPolicy | null
   outbox_ttl_minutes: number
   /** Calls of this session waiting in the outbox. */
   outbox_count: number
@@ -62,9 +72,57 @@ export type AgentSession<S = unknown> = {
   last_used_at: string | null
 }
 
+/** What happens when a session calls a tool: it runs, waits in the outbox
+ * for approval, or is refused. */
+export type ToolAction = "allow" | "outbox" | "deny"
+
+/** What a tool does, as permissions tell tools apart: a read, a write, or a
+ * write that is destructive. */
+export type ToolClass = "read" | "write" | "destructive"
+
+/** The action for each class of tool a policy does not name. */
+export type KindDefaults = Record<ToolClass, ToolAction>
+
+/** Which tools a session may call and how. */
+export type ToolPolicy = {
+  /** For every tool `tools` does not name, tools added later included. */
+  defaults: KindDefaults
+  /** Actions for single tools, by name; they win over `defaults`. */
+  tools: Record<string, ToolAction>
+}
+
+/** Where a session's action for a tool comes from. */
+export type ToolActionSource =
+  /** The session's policy names the tool. */
+  | "tool"
+  /** The policy's default for the tool's class. */
+  | "class"
+  /** The session's `allowed_tools` and `use_outbox`. */
+  | "legacy"
+  /** The session is read-only and the tool writes. */
+  | "read_only"
+  /** The session is disabled. */
+  | "disabled"
+  /** Built-in tools are always available to enabled sessions. */
+  | "builtin"
+
+/** `GET /api/sessions/:id/tools`: what a session's permissions do with one
+ * of the service's tools. */
+export type SessionTool = {
+  name: string
+  action: ToolAction
+  source: ToolActionSource
+  /** Calls would go to the outbox, but the server has none, so they are
+   * refused. */
+  outbox_unavailable?: true
+}
+
 export type ToolKind = "read" | "write"
 
-export type ToolInfo = {
+/** One of the service's tools. `X` is the shape of `extra`, what the service
+ * tells its dashboard about its tools beyond this; without it, `extra` is
+ * left out. */
+export type ToolInfo<X = never> = {
   name: string
   title: string
   description: string
@@ -77,7 +135,17 @@ export type ToolInfo = {
   input_schema: JsonObject
   /** The service's hints for the outbox editor. */
   ui?: ToolUiHints
-}
+  /** Whether a call may run again after the credential was renewed. */
+  retry_safe: boolean
+  /** Changes whenever the tool's definition does. */
+  hash: string
+} & ([X] extends [never]
+  ? unknown
+  : {
+      /** Whatever else the service tells its dashboard about the tool;
+       * absent when it tells nothing. */
+      extra?: X
+    })
 
 /** Hints a service gives the outbox editor about a tool's arguments. */
 export type ToolUiHints = {
@@ -109,12 +177,25 @@ export type ToolCall = {
   created_at: string
   outbox_expires_at: string | null
   decided_at: string | null
+  /** `ToolInfo.hash` of the tool when it was called, if known. */
+  tool_hash: string | null
 }
 
 /** `GET /api/tool-calls/:id`. */
 export type ToolCallDetail = ToolCall & {
   /** The full arguments while the call waits in the outbox, else null. */
   editable_arguments: JsonObject | null
+  /** The tool: as it was when the call was queued while it waits in the
+   * outbox, as it is now otherwise; null when neither is known. */
+  tool_info: ToolInfo | null
+  /** The tool changed since the call was made; approving it needs
+   * `acknowledge_changes`. */
+  tool_changed: boolean
+  /** The tool is no longer served, so the call can only be discarded. */
+  tool_removed: boolean
+  /** The tool as it is now when `tool_changed`, to review the call against
+   * before approving it; null otherwise. */
+  current_tool_info: ToolInfo | null
 }
 
 export type OAuthRequest = {

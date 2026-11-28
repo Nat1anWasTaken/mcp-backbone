@@ -35,6 +35,11 @@ import {
 } from "../../components/tool-call-arguments"
 import { useDashboardConfig } from "../../config"
 import type { ToolCall } from "../../lib/api"
+import {
+  approveLabel,
+  ToolChangeAlert,
+  type ToolChange,
+} from "./tool-change-alert"
 
 export function OutboxItemPage() {
   return (
@@ -57,7 +62,11 @@ export function OutboxItemPage() {
 function OutboxItemContent() {
   const call = useToolCall(useRequiredParam("id"))
   const tools = useTools()
-  const tool = tools.data?.find((tool) => tool.name === call.data?.tool)
+  // The tool as the call knows it (as it was when queued, while queued),
+  // else as the server lists it now.
+  const tool =
+    call.data?.tool_info ??
+    tools.data?.find((tool) => tool.name === call.data?.tool)
 
   if (call.isPending) {
     return <Skeleton className="h-96 w-full" />
@@ -109,6 +118,11 @@ function ReviewCard({
   const [draft, setDraft] = useState(original)
   const [invalid, setInvalid] = useState<ReadonlySet<string>>(new Set())
   const deciding = approve.isPending || discard.isPending
+  const change: ToolChange = call.tool_removed
+    ? "removed"
+    : call.tool_changed
+      ? "changed"
+      : null
   const edits = changedArguments(original, draft)
   const edited = Object.keys(edits).length > 0
   // Only a hint: the server decides whether the call has expired.
@@ -146,7 +160,12 @@ function ReviewCard({
             </CardAction>
           )}
         </CardHeader>
-        <CardContent>
+        <CardContent className="gap-4 flex flex-col">
+          <ToolChangeAlert
+            change={change}
+            queued={call.tool_info}
+            current={call.current_tool_info}
+          />
           <ArgumentsEditor
             tool={tool}
             toolName={call.tool}
@@ -158,15 +177,18 @@ function ReviewCard({
         </CardContent>
         <CardFooter className="gap-2 flex-wrap">
           <Button
-            disabled={deciding || invalid.size > 0}
+            variant={change === "changed" ? "destructive" : "default"}
+            disabled={deciding || invalid.size > 0 || change === "removed"}
             onClick={() =>
               approve.mutate({
                 id: call.id,
                 arguments: edited ? edits : undefined,
+                // The warning above is in view, so this is the user's go.
+                acknowledge_changes: change === "changed",
               })
             }
           >
-            {edited ? "Approve with edits" : "Approve"}
+            {approveLabel(change, edited)}
           </Button>
           <Button
             variant="outline"

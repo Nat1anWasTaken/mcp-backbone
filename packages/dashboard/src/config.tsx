@@ -6,7 +6,14 @@ import {
 } from "react"
 import type { RouteObject } from "react-router"
 
-import type { AgentSession, Me, OAuthRequest, ToolCall, User } from "./lib/api"
+import type {
+  AgentSession,
+  KeyedLink,
+  Me,
+  OAuthRequest,
+  ToolCall,
+  User,
+} from "./lib/api"
 
 /** Something to render: a node, or a component (which may call hooks). */
 export type Slot = ReactNode | ComponentType
@@ -108,6 +115,16 @@ export type DashboardConfig = {
    * default reads the framework's link status (`LinkStore`); a service
    * whose `link_status` reports something else must pass its own. */
   linkHealth?: (me: Me<unknown>) => LinkHealth
+  /** For a service that links several upstream accounts per user (e.g. one
+   * per workspace), as `GET /api/links` lists them. When set, the overview
+   * lists the links. */
+  links?: {
+    /** How a link is named, e.g. its workspace (default: its key). */
+    label?: (link: KeyedLink) => ReactNode
+    /** The links' health; replaces `linkHealth`, with a banner for each
+     * entry that is not ok or has a title. */
+    health?: (links: KeyedLink[], me: Me<unknown>) => LinkHealth[]
+  }
   /** Extra sidebar links, after Overview, Sessions, Outbox and Activity. */
   nav?: NavItem[]
   /** Extra routes inside the signed-in layout. */
@@ -118,6 +135,9 @@ export type DashboardConfig = {
   overviewCards?: ComponentType[]
   /** Extra cards on a session's page, e.g. which workspaces it may touch. */
   sessionCards?: ComponentType<SessionCardProps<never>>[]
+  /** Replaces the session page's tools card, e.g. with one that sets
+   * actions per workspace (see `ToolPolicyEditor`); `false` hides it. */
+  sessionToolsCard?: ComponentType<SessionCardProps<never>> | false
   /** Extra badges for a session, e.g. "Limited workspaces". */
   sessionBadges?: (session: AgentSession<never>) => ReactNode
   consent?: {

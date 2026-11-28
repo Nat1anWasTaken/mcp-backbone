@@ -8,6 +8,7 @@ import { toast } from "sonner"
 
 import {
   api,
+  ApiError,
   withQuery,
   type ToolCall,
   type ToolCallDetail,
@@ -17,6 +18,7 @@ import {
 import { closeNotification } from "../lib/push"
 import { useFeatures } from "./use-meta"
 import { sessionsQueryKey } from "./use-sessions"
+import { toolsQueryKey } from "./use-tools"
 
 export type ToolCallFilters = {
   session_id?: string
@@ -90,15 +92,24 @@ export type Decision = {
   id: string
   /** Arguments the user changed, merged over the agent's when approving. */
   arguments?: Record<string, unknown>
+  /** When approving: the user reviewed the call against its tool as it is
+   * now, which changed since the call was made. Without it, approving such
+   * a call fails with `409 tool_changed`. */
+  acknowledge_changes?: boolean
 }
 
 export function useDecideToolCall(decision: "approve" | "discard") {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, arguments: edits }: Decision) =>
+    mutationFn: ({ id, arguments: edits, acknowledge_changes }: Decision) =>
       api.post<ToolCall>(
         `/api/tool-calls/${id}/${decision}`,
-        edits ? { arguments: edits } : {}
+        decision === "approve"
+          ? {
+              ...(edits && { arguments: edits }),
+              ...(acknowledge_changes && { acknowledge_changes }),
+            }
+          : {}
       ),
     onSuccess: (call) => {
       void closeNotification(call.id.replace(/-/g, ""))
@@ -109,7 +120,16 @@ export function useDecideToolCall(decision: "approve" | "discard") {
       }
     },
     // e.g. 409 when the call already expired; the refetch below drops it.
-    onError: (error) => toast.error(error.message),
+    onError: (error) => {
+      toast.error(error.message)
+      // The tool changed or is gone since the tools were listed.
+      if (
+        error instanceof ApiError &&
+        (error.code === "tool_changed" || error.code === "tool_removed")
+      ) {
+        void queryClient.invalidateQueries({ queryKey: toolsQueryKey })
+      }
+    },
     onSettled: () =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: toolCallsQueryKey }),

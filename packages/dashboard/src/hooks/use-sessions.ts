@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 
-import { api, type AgentSession } from "../lib/api"
+import { api, type AgentSession, type SessionTool } from "../lib/api"
 
 export type SessionPatch<S = unknown> = Partial<
   Pick<
@@ -12,6 +12,7 @@ export type SessionPatch<S = unknown> = Partial<
     | "allowed_tools"
     | "scope"
     | "use_outbox"
+    | "tool_policy"
     | "outbox_ttl_minutes"
   >
 >
@@ -30,6 +31,15 @@ export function useSession<S = unknown>(id: string) {
   return useQuery({
     queryKey: sessionQueryKey(id),
     queryFn: () => api.get<AgentSession<S>>(`/api/sessions/${id}`),
+  })
+}
+
+/** What the session's permissions do with each of the service's tools.
+ * Refetched with the session, so it follows the session's changes. */
+export function useSessionTools(id: string) {
+  return useQuery({
+    queryKey: [...sessionQueryKey(id), "tools"],
+    queryFn: () => api.get<SessionTool[]>(`/api/sessions/${id}/tools`),
   })
 }
 

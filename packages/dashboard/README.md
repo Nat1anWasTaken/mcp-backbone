@@ -61,9 +61,11 @@ mountDashboard({
 | `serverName`                                          | The name in `claude mcp add …` commands; default the server's slug.                                                                                                                                                      |
 | `userDisplay(user)`                                   | How the sidebar shows the user.                                                                                                                                                                                          |
 | `linkHealth(me)`                                      | Whether the linked account works; when not, a banner and the consent screen say so. The default reads the framework's link status (`LinkStore`); a service whose `link_status` reports something else must pass its own. |
+| `links.label(link)`, `links.health(links, me)`        | For a service that links several accounts per user (`GET /api/links`): the overview lists them by `label` (default: the key), and `health` gives a banner per entry in place of `linkHealth`.                            |
 | `nav`, `routes`, `publicRoutes`                       | Extra sidebar links and pages, inside or outside the signed-in layout. A link's `icon` is any `ComponentType<{ className?: string }>`, e.g. a `lucide-react` icon of the app's own version.                              |
 | `overviewCards`                                       | Cards at the top of the overview, e.g. the linked account.                                                                                                                                                               |
 | `sessionCards`, `sessionBadges`                       | A session's extra settings, e.g. its scope editor, and badges.                                                                                                                                                           |
+| `sessionToolsCard`                                    | Replaces the session's tools card, e.g. with actions per workspace built from `ToolPolicyEditor`; `false` hides it.                                                                                                      |
 | `consent.readOnly`, `consent.outbox`, `consent.intro` | Defaults and extra content of the consent screen.                                                                                                                                                                        |
 | `toolCalls[tool]`                                     | `arguments`, `result`, `aside` (with `hasAside(call, args)` to leave it out for some calls), and per-argument `fields` editors, for tools that read better than JSON.                                                    |
 | `toolGroups`                                          | Display names of `ToolInfo.group`s.                                                                                                                                                                                      |
@@ -74,8 +76,9 @@ schema, following local `$ref`s (schemars puts enums in `$defs`), so enum
 arguments get a select.
 
 Pages and hooks for the service's own UI are exported too (`useMe`,
-`useSessions`, `useUpdateSession`, `LoginShell`, `PageHeader`, `ErrorAlert`,
-…), and the UI components under `@nat1an/mcp-backbone-dashboard/ui/*`.
+`useSessions`, `useUpdateSession`, `useSessionTools`, `useLinks`,
+`LoginShell`, `PageHeader`, `ErrorAlert`, `ToolPolicyEditor`,
+`ToolActionSelect`, …), and the UI components under `@nat1an/mcp-backbone-dashboard/ui/*`.
 `LoginShell` takes `description` and `footer` like the config's, and a
 `className` for its card, e.g. `max-w-md` for a wider sign-in step.
 

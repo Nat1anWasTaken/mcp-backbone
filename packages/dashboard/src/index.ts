@@ -21,6 +21,12 @@ export * from "./lib/api"
 export { queryClient } from "./lib/query-client"
 export { MCP_URL } from "./lib/mcp-url"
 export { defaultLinkHealth, linkHealth } from "./lib/link-health"
+export {
+  policyAction,
+  policyFromLegacy,
+  toolClass,
+  usesOutbox,
+} from "./lib/tool-policy"
 export * from "./lib/format"
 
 // Hooks.
@@ -31,6 +37,7 @@ export {
   useDeleteSession,
   useSession,
   useSessions,
+  useSessionTools,
   useUpdateSession,
   type SessionPatch,
 } from "./hooks/use-sessions"
@@ -42,9 +49,16 @@ export {
   useRecentToolCalls,
   useToolCall,
   useToolCallLog,
+  type Decision,
   type ToolCallFilters,
 } from "./hooks/use-tool-calls"
-export { useTools } from "./hooks/use-tools"
+export { toolsQueryKey, useTools } from "./hooks/use-tools"
+export {
+  linksQueryKey,
+  useDeleteLink,
+  useLinkHealth,
+  useLinks,
+} from "./hooks/use-links"
 export { useNow } from "./hooks/use-now"
 export { useDebouncedValue } from "./hooks/use-debounced-value"
 export { useRequiredParam } from "./hooks/use-required-param"
@@ -53,6 +67,15 @@ export { useRequiredParam } from "./hooks/use-required-param"
 export { LoginShell, nextPath, renderSlot } from "./pages/login-page"
 export { CountCard, McpUrlCard } from "./pages/overview/overview-page"
 export { JsonField } from "./pages/outbox/arguments-editor"
+export { SessionToolsCard } from "./pages/sessions/session-tools-card"
+export {
+  EffectiveActionBadge,
+  ToolActionSelect,
+  ToolPolicyEditor,
+  type ToolActionSelectProps,
+  type ToolPolicyEditorProps,
+} from "./pages/sessions/tool-policy-editor"
+export { LinkedAccountsCard } from "./components/linked-accounts-card"
 export { CopyField } from "./components/copy-field"
 export { ErrorAlert } from "./components/error-alert"
 export { JsonBlock } from "./components/json-block"
