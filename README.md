@@ -72,16 +72,12 @@ crate and the package to the same version, updates `CHANGELOG.md` from the
 conventional commits, tags, publishes to crates.io and npm, and creates the
 GitHub release.
 
-Publishing uses trusted publishing (OIDC). The first release has no package
-to configure it on yet, so it uses tokens:
-
-1. Add `CARGO_REGISTRY_TOKEN` (crates.io, scope `publish-new`) and
-   `NPM_TOKEN` (npm, an automation or granular token) as secrets of the
-   `release` environment.
-2. Run the workflow with `current` to release `0.1.0`.
-3. Configure trusted publishing for this repository, workflow `release.yml`
-   and environment `release`, on both crates.io (crate settings) and npm
-   (package settings), then delete both secrets.
+Publishing uses trusted publishing (OIDC) on crates.io and npm, configured
+for this repository, workflow `release.yml` and environment `release`; no
+tokens are involved. Every step skips what is already done, so if a release
+fails partway (say npm publishing fails after crates.io took the crate), fix
+the cause and run the workflow with **retry**: it finishes the latest tag's
+release without bumping the version again.
 
 ## Keeping services up to date
 
