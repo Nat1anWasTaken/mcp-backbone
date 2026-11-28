@@ -1,6 +1,6 @@
 {
   "name": "@nat1an/mcp-backbone-dashboard",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "The permission dashboard of mcp-backbone servers: sign-in, connected agents, the outbox and the activity log",
   "license": "MIT",
   "type": "module",
