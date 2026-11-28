@@ -3,6 +3,8 @@
 Every release of the `mcp-backbone` crate and the
 `@nat1an/mcp-backbone-dashboard` package, which share a version.
 
+## [0.1.2] - 2026-11-28
+
 ## [0.1.1] - 2026-11-28
 
 ### Features
